@@ -306,7 +306,7 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
     opt_sl = max(opt_entry * 0.70, opt_entry - opt_risk)
     
     # 40/30/30 Targets Setup
-    opt_t1 = opt_entry + opt_risk * 1.5
+    opt_t1 = opt_entry + opt_risk * 1.25
     opt_t2 = opt_entry + opt_risk * 3.0
     opt_t3 = opt_entry + opt_risk * 5.0
 
@@ -315,10 +315,13 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
     reject_reason = ""
     
     # MANDATORY checklist: Underlying + Options confirmations
+    # ML Gating: Advisory-only by default unless explicitly enabled via ML_GATE_ENABLED=true
+    ml_gate_enabled = os.environ.get("ML_GATE_ENABLED", "false").lower() in ["true", "1", "yes"]
+    ml_confirmed = True
+    if ml_gate_enabled:
+        ml_confirmed = (ml_prob_val >= 0.60)
+
     underlying_confirmed = (strategy_score >= threshold)
-    
-    # If ML probability is available, apply as a weighted indicator rather than a hard veto
-    ml_confirmed = (ml_prob_val >= 0.40) # soft threshold
 
     if not underlying_confirmed:
         final_signal = "HOLD"
@@ -326,6 +329,9 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
     elif not option_confirmed or option_state == "INVALID":
         final_signal = "HOLD"
         reject_reason = f"Options data confirmation failed / invalid (Option State={option_state})"
+    elif ml_gate_enabled and not ml_confirmed:
+        final_signal = "HOLD"
+        reject_reason = f"ML Win Probability Gate failed ({ml_prob_val*100:.1f}% < 60.0%)"
     else:
         final_signal = "BUY" if htf_bias == "BULLISH" else "SELL"
         reject_reason = "Setup conditions successfully satisfied."
@@ -354,6 +360,8 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
         # Extended Scores
         "strategy_score": round(strategy_score, 1),
         "ml_probability": round(ml_prob_val * 100.0, 1),
+        "ml_predicted_class": ml_pred_class if 'ml_pred_class' in locals() else None,
+        "ml_gate_enabled": ml_gate_enabled,
         "trade_quality_score": round(trade_quality_score, 1),
         
         # Structural state machine logs
@@ -398,7 +406,7 @@ def calculate_crt_po3_signal(
     min_signal_score: float = 7.0,
     min_rr: float = 1.5,
     sweep_mode: str = "LIVE_SWEEP",
-    max_holding_time_minutes: int = 5,
+    max_holding_time_minutes: int = 25,
     force_session_valid: bool = False
 ) -> Dict[str, Any]:
     """
@@ -470,14 +478,14 @@ def calculate_crt_po3_signal(
         df_4h = df_15m
 
     # ----------------------------------------------------
-    # GATE 7: Valid Trading Session (9:20 - 15:10 IST)
+    # GATE 7: Valid Trading Session (09:30 - 14:30 IST)
     # ----------------------------------------------------
     hour_min = now_ist.hour * 60 + now_ist.minute
-    session_valid = force_session_valid or ((9 * 60 + 20) <= hour_min <= (15 * 60 + 10) and now_ist.weekday() < 5)
+    session_valid = force_session_valid or ((9 * 60 + 30) <= hour_min <= (14 * 60 + 30) and now_ist.weekday() < 5)
     base_res["gate_results"]["gate_7_session"] = session_valid
     if not session_valid:
         base_res["failed_gate"] = "GATE_7_SESSION"
-        base_res["reason"] = f"Outside active trading session ({now_ist.strftime('%H:%M')} IST)"
+        base_res["reason"] = f"Outside active trading session 09:30-14:30 ({now_ist.strftime('%H:%M')} IST)"
         return base_res
 
     # ----------------------------------------------------
@@ -535,40 +543,99 @@ def calculate_crt_po3_signal(
     # ----------------------------------------------------
     # GATE 6: Minimum Risk to Reward Ratio (Index Level)
     # ----------------------------------------------------
-    atr = float(df_1m["Close"].rolling(14).std().iloc[-1]) if len(df_1m) >= 14 else 15.0
-    atr = max(10.0, atr)
+    # Calculate 15M ATR for structural risk normalization & fallback
+    if df_15m is not None and len(df_15m) >= 14:
+        try:
+            atr_15m = float(ta.volatility.AverageTrueRange(df_15m["High"], df_15m["Low"], df_15m["Close"], window=14).average_true_range().iloc[-1])
+        except Exception:
+            atr_15m = float(df_15m["Close"].rolling(14).std().iloc[-1])
+    else:
+        atr_15m = 20.0
+    if pd.isna(atr_15m) or atr_15m <= 0:
+        atr_15m = 20.0
+
+    fallback_risk_dist = 1.5 * atr_15m
+
+    # Extract 15M confirmed swings if available for higher timeframe structural reference
+    swings_15m_h, swings_15m_l = detect_swings(df_15m, window=2) if (df_15m is not None and len(df_15m) >= 7) else ([], [])
+
+    idx_entry = entry_price
 
     if direction == "BULLISH":
-        idx_entry = entry_price
-        idx_stop = crt_sweep.get("sweep_low", entry_price - 1.5 * atr)
-        risk_dist = max(10.0, idx_entry - idx_stop)
-        # Cap risk to reasonable distance (max 3x ATR)
-        if risk_dist > 3.0 * atr:
-            idx_stop = idx_entry - 2.0 * atr
-            risk_dist = 2.0 * atr
-        idx_target = idx_entry + risk_dist * 2.0
-    else:
-        idx_entry = entry_price
-        idx_stop = crt_sweep.get("sweep_high", entry_price + 1.5 * atr)
-        risk_dist = max(10.0, idx_stop - idx_entry)
-        if risk_dist > 3.0 * atr:
-            idx_stop = idx_entry + 2.0 * atr
-            risk_dist = 2.0 * atr
-        idx_target = idx_entry - risk_dist * 2.0
+        # Meaningful confirmed structural swing low below entry (must be >= 0.5 * atr_15m away from entry)
+        confirmed_swing_lows = [p for p in [s["price"] for s in swings_15m_l + swings_l] if (idx_entry - p) >= 0.5 * atr_15m]
+        if confirmed_swing_lows:
+            idx_stop = max(confirmed_swing_lows)
+        else:
+            idx_stop = idx_entry - fallback_risk_dist
 
-    target_dist = abs(idx_target - idx_entry)
+        risk_dist = max(10.0, idx_entry - idx_stop)
+
+        # Structural Target Hierarchy:
+        # 1. Nearest confirmed 15M opposing swing high above entry (if RR >= min_rr)
+        # 2. Previous 4H range high (if RR >= min_rr)
+        # 3. Otherwise reject setup
+        opp_15m = [s["price"] for s in swings_15m_h if s["price"] > idx_entry]
+        target_15m = min(opp_15m) if opp_15m else None
+        rr_15m = round((target_15m - idx_entry) / risk_dist, 2) if (target_15m is not None and risk_dist > 0) else 0.0
+
+        prev_4h_high = float(crt_sweep.get("prev_4h_high", 0.0) or 0.0)
+        rr_4h = round((prev_4h_high - idx_entry) / risk_dist, 2) if (prev_4h_high > idx_entry and risk_dist > 0) else 0.0
+
+        if target_15m is not None and rr_15m >= min_rr:
+            idx_target = target_15m
+            target_source = "15M_SWING"
+        elif prev_4h_high > idx_entry and rr_4h >= min_rr:
+            idx_target = prev_4h_high
+            target_source = "4H_RANGE"
+        else:
+            idx_target = target_15m if target_15m is not None else (prev_4h_high if prev_4h_high > idx_entry else idx_entry)
+            target_source = "NONE"
+    else:
+        # Meaningful confirmed structural swing high above entry (must be >= 0.5 * atr_15m away from entry)
+        confirmed_swing_highs = [p for p in [s["price"] for s in swings_15m_h + swings_h] if (p - idx_entry) >= 0.5 * atr_15m]
+        if confirmed_swing_highs:
+            idx_stop = min(confirmed_swing_highs)
+        else:
+            idx_stop = idx_entry + fallback_risk_dist
+
+        risk_dist = max(10.0, idx_stop - idx_entry)
+
+        # Structural Target Hierarchy:
+        # 1. Nearest confirmed 15M opposing swing low below entry (if RR >= min_rr)
+        # 2. Previous 4H range low (if RR >= min_rr)
+        # 3. Otherwise reject setup
+        opp_15m = [s["price"] for s in swings_15m_l if s["price"] < idx_entry]
+        target_15m = max(opp_15m) if opp_15m else None
+        rr_15m = round((idx_entry - target_15m) / risk_dist, 2) if (target_15m is not None and risk_dist > 0) else 0.0
+
+        prev_4h_low = float(crt_sweep.get("prev_4h_low", 0.0) or 0.0)
+        rr_4h = round((idx_entry - prev_4h_low) / risk_dist, 2) if (0.0 < prev_4h_low < idx_entry and risk_dist > 0) else 0.0
+
+        if target_15m is not None and rr_15m >= min_rr:
+            idx_target = target_15m
+            target_source = "15M_SWING"
+        elif 0.0 < prev_4h_low < idx_entry and rr_4h >= min_rr:
+            idx_target = prev_4h_low
+            target_source = "4H_RANGE"
+        else:
+            idx_target = target_15m if target_15m is not None else (prev_4h_low if 0.0 < prev_4h_low < idx_entry else idx_entry)
+            target_source = "NONE"
+
+    target_dist = abs(idx_target - idx_entry) if idx_target > 0 else 0.0
     calculated_rr = round(target_dist / risk_dist, 2) if risk_dist > 0 else 0.0
 
     base_res["index_entry"] = round(idx_entry, 2)
     base_res["index_stop"] = round(idx_stop, 2)
     base_res["index_target"] = round(idx_target, 2)
     base_res["index_rr"] = calculated_rr
-    
+    base_res["target_source"] = target_source
+
     rr_valid = calculated_rr >= min_rr
     base_res["gate_results"]["gate_6_min_rr"] = rr_valid
     if not rr_valid:
         base_res["failed_gate"] = "GATE_6_MIN_RR"
-        base_res["reason"] = f"Calculated R:R {calculated_rr:.2f} is below minimum required {min_rr:.2f}"
+        base_res["reason"] = f"Calculated structural R:R {calculated_rr:.2f} is below minimum required {min_rr:.2f} (Target: {idx_target:.2f} [{target_source}], Entry: {idx_entry:.2f}, Stop: {idx_stop:.2f})"
         return base_res
 
     # ----------------------------------------------------
@@ -598,14 +665,20 @@ def calculate_crt_po3_signal(
     else:
         opt_entry = max(20.0, close_price * 0.008)
 
-    opt_risk = max(5.0, abs(opt_delta) * risk_dist)
+    opt_risk = round(abs(opt_delta) * risk_dist, 2)
     opt_sl = max(opt_entry * 0.70, opt_entry - opt_risk)
     opt_target = opt_entry + (opt_risk * calculated_rr)
+    opt_t1 = opt_entry + (opt_risk * 1.25)
+    opt_t2 = opt_entry + (opt_risk * 3.0)
+    opt_t3 = opt_entry + (opt_risk * 5.0)
 
     base_res["option_contract"] = opt_contract
     base_res["option_entry"] = round(opt_entry, 2)
     base_res["option_sl"] = round(opt_sl, 2)
     base_res["option_target"] = round(opt_target, 2)
+    base_res["target_1"] = round(opt_t1, 2)
+    base_res["target_2"] = round(opt_t2, 2)
+    base_res["target_3"] = round(opt_t3, 2)
     base_res["delta"] = round(opt_delta, 2)
     base_res["spread_pct"] = round(opt_spread_pct * 100.0, 2)
 

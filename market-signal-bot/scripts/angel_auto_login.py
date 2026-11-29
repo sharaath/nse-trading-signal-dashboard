@@ -84,8 +84,18 @@ def generate_angel_session(
 
     try:
         import pyotp
-        totp = pyotp.TOTP(totp_key).now()
-        logger.info(f"Generated Angel One TOTP successfully: {totp[:2]}****")
+        import time, urllib.request, email.utils
+        timestamp = int(time.time())
+        try:
+            req = urllib.request.Request("https://www.google.com", method="HEAD")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                d_str = resp.headers.get("Date")
+                if d_str:
+                    timestamp = int(email.utils.parsedate_to_datetime(d_str).timestamp())
+        except Exception:
+            pass
+        totp = pyotp.TOTP(totp_key).at(timestamp)
+        logger.info(f"Generated Angel One TOTP successfully: {totp[:2]}**** (timestamp {timestamp})")
     except Exception as e:
         raise RuntimeError(f"Failed to compute TOTP: {e}")
 

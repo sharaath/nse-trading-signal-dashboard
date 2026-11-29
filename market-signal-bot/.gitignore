@@ -12,3 +12,20 @@ node_modules/
 dist/
 .env.production
 .env.local
+
+# Generated data, reports, models, and artifacts
+data/*.parquet
+data/*.csv
+data/*.json
+data/*.txt
+data/priority4_exit_audit_report.md
+reports/
+research/**/data/
+research/**/reports/
+*.pkl
+*.joblib
+*.sqlite
+*.sqlite3
+steps/
+logs/
+.pytest_cache/

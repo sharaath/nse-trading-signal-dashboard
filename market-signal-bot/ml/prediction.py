@@ -94,6 +94,13 @@ class MLPredictionEngine:
         else:
             feats["vol_ratio"] = 1.0
 
+        # 3. Candlestick Formations (from Candlestick Cheat Sheet)
+        from signals.candlestick_patterns import CandlestickPatternDetector
+        cs_detector = CandlestickPatternDetector()
+        cs_feats = cs_detector.extract_pattern_features_series(df)
+        for col in cs_feats.columns:
+            feats[col] = cs_feats[col]
+
         return feats.fillna(0.0)
 
     def prepare_multiclass_labels(
@@ -220,12 +227,14 @@ class MLPredictionEngine:
         train_end = int(n_samples * 0.70)
         val_end = int(n_samples * 0.85)
         
-        X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
-        X_val, y_val = X.iloc[train_end:val_end], y.iloc[train_end:val_end]
+        # Purge boundary seams: drop the last lookforward_candles rows from Train and Val
+        # so no label's forward-looking evaluation window crosses into the next partition.
+        X_train, y_train = X.iloc[:train_end - lookforward_candles], y.iloc[:train_end - lookforward_candles]
+        X_val, y_val = X.iloc[train_end:val_end - lookforward_candles], y.iloc[train_end:val_end - lookforward_candles]
         X_test, y_test = X.iloc[val_end:], y.iloc[val_end:]
         
-        # Train Multi-Class Classifier
-        self.model = RandomForestClassifier(n_estimators=100, max_depth=6, random_state=42)
+        # Train Multi-Class Classifier with balanced weights to handle class imbalance
+        self.model = RandomForestClassifier(n_estimators=100, max_depth=5, class_weight="balanced", random_state=42)
         self.model.fit(X_train, y_train)
         
         # Score across periods
@@ -233,8 +242,7 @@ class MLPredictionEngine:
         val_acc = self.model.score(X_val, y_val)
         test_acc = self.model.score(X_test, y_test)
         
-        # Fit on 100% data and cache
-        self.model.fit(X, y)
+        # Save model trained strictly on training set to maintain out-of-sample separation
         self.save_model()
         
         msg = (

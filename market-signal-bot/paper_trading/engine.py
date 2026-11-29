@@ -1,18 +1,49 @@
 import logging
 import os
 from datetime import datetime, timezone
+from typing import Any, Optional, List, Dict
 from sqlalchemy.orm import Session
 
-from db.models import PaperTrade, SystemSettings
+from db.models import PaperTrade, SystemSettings, UserSubscription
 from signals.option_chain_provider import NSEOptionChainProvider
 from worker.option_scanner import send_telegram_alert
 from signals.providers import get_data_provider
+from signals.market_hours import get_current_utc_time
+from config.system_settings import get_system_setting_int
 
 logger = logging.getLogger(__name__)
 
 class PaperTradingManager:
     def __init__(self):
-        self.chain_provider = NSEOptionChainProvider()
+        self._chain_provider = None
+
+    @property
+    def chain_provider(self):
+        if self._chain_provider is None:
+            self._chain_provider = NSEOptionChainProvider()
+        return self._chain_provider
+
+    def reconcile_orphan_trades(self, db: Session):
+        """
+        Startup reconciliation hook: safely closes orphan trades from previous sessions
+        and cleans up expired active positions following a worker restart.
+        """
+        active_trades = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").all()
+        if not active_trades:
+            return
+
+        today_date = datetime.now(timezone.utc).date()
+        for trade in active_trades:
+            trade_entry_date = trade.entry_time.date() if trade.entry_time else today_date
+            # 1. Close trades from previous trading days (EOD auto-squareoff)
+            if trade_entry_date < today_date:
+                trade.status = "CLOSED"
+                trade.exit_reason = "EOD_SQUAREOFF"
+                trade.exit_time = datetime.now(timezone.utc)
+                trade.exit_price = trade.current_price or trade.entry_price
+                trade.pnl = round((trade.exit_price - trade.entry_price) * trade.qty, 2)
+                logger.warning(f"Reconciled orphan trade {trade.option_contract} (EOD Squareoff).")
+        db.commit()
 
     def update_active_trades(self, db: Session):
         """
@@ -24,7 +55,8 @@ class PaperTradingManager:
         Trails Stop Loss continuously using underlying spot ATR boundaries.
         """
         active_trades = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").all()
-        if not active_trades:
+        pending_trades = db.query(PaperTrade).filter(PaperTrade.status == "PENDING").all()
+        if not active_trades and not pending_trades:
             return
 
         chat_id = None
@@ -33,6 +65,61 @@ class PaperTradingManager:
             chat_id = set_chat.value
         else:
             chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+
+        subs = db.query(UserSubscription).filter(UserSubscription.is_active == True).all()
+        sub_ids = [s.chat_id for s in subs] if subs else []
+        if chat_id and chat_id not in sub_ids:
+            sub_ids.append(chat_id)
+
+        def dispatch_alert(text: str):
+            for cid in sub_ids:
+                try:
+                    send_telegram_alert(text, cid)
+                except Exception as ex:
+                    logger.error(f"Error dispatching trade alert to {cid}: {ex}")
+
+        # Check and process PENDING limit orders (Plan B)
+        for p_trade in pending_trades:
+            try:
+                now_u = get_current_utc_time()
+                entry_t = p_trade.entry_time if p_trade.entry_time else now_u
+                if entry_t.tzinfo is None:
+                    entry_t = entry_t.replace(tzinfo=timezone.utc)
+                elapsed_mins = (now_u - entry_t).total_seconds() / 60.0
+                timeout_mins = get_system_setting_int("limit_order_timeout_minutes", 45, db=db)
+
+                if elapsed_mins >= timeout_mins:
+                    p_trade.status = "EXPIRED"
+                    p_trade.exit_reason = "LIMIT_TIMEOUT_EXPIRED"
+                    p_trade.exit_time = now_u
+                    logger.info(f"Limit order expired for {p_trade.option_contract} after {elapsed_mins:.1f} mins.")
+                    continue
+
+                sym_clean = "NIFTY" if "NIFTY" in p_trade.symbol.upper() else ("BANKNIFTY" if "BANK" in p_trade.symbol.upper() else p_trade.symbol)
+                chain = self.chain_provider.get_full_chain(sym_clean)
+                digits = [int(p) for p in p_trade.option_contract.replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
+                strike_num = digits[0] if digits else 24000
+                opt_type = "CE" if "CALL" in p_trade.direction else "PE"
+                curr_ltp = 0.0
+                for contract in chain.get("chain", []):
+                    if contract["strike"] == strike_num:
+                        curr_ltp = contract["ce_ltp"] if opt_type == "CE" else contract["pe_ltp"]
+                        break
+
+                if curr_ltp > 0:
+                    p_trade.current_price = curr_ltp
+                    limit_p = p_trade.pending_limit_price or p_trade.entry_price
+                    if curr_ltp <= limit_p:
+                        p_trade.status = "ACTIVE"
+                        p_trade.fill_price = curr_ltp
+                        p_trade.entry_price = limit_p
+                        p_trade.entry_time = now_u
+                        logger.info(f"Limit order filled for {p_trade.option_contract} at {curr_ltp:.2f} (Limit: {limit_p:.2f}).")
+                        dispatch_alert(f"🎯 *LIMIT ORDER FILLED*\n\nContract: `{p_trade.option_contract}`\nFill Price: ₹{curr_ltp:,.2f}\nStop Loss: ₹{p_trade.stop_loss:,.2f}\nTarget 1: ₹{p_trade.target_1:,.2f}")
+                        active_trades.append(p_trade)
+            except Exception as e:
+                logger.error(f"Error checking pending trade {p_trade.id}: {e}")
+        db.commit()
 
         provider = get_data_provider()
 
@@ -46,280 +133,291 @@ class PaperTradingManager:
                 atr = float(spot_df["Close"].rolling(14).std().iloc[-1]) if len(spot_df) >= 14 else spot_price * 0.005
 
                 # 2. Fetch live option chain & contract price
-                chain = self.chain_provider.get_full_chain(trade.symbol)
+                sym_clean = "NIFTY" if "NIFTY" in trade.symbol.upper() else ("BANKNIFTY" if "BANK" in trade.symbol.upper() else trade.symbol)
+                chain = self.chain_provider.get_full_chain(sym_clean)
                 option_ltp = 0.0
                 option_delta = 0.55 if "CALL" in trade.direction else -0.55
                 option_spread = 0.005
-                option_vol = 1000
                 exit_bid = 0.0
                 
-                strike_num = int(trade.option_contract.split()[1])
+                # Robust strike number extraction
+                digits = [int(p) for p in trade.option_contract.replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
+                strike_num = digits[0] if digits else 24000
                 for contract in chain.get("chain", []):
                     if contract["strike"] == strike_num:
                         option_type = "CE" if "CALL" in trade.direction else "PE"
                         option_ltp = contract["ce_ltp"] if option_type == "CE" else contract["pe_ltp"]
                         option_delta = contract["ce_delta"] if option_type == "CE" else contract["pe_delta"]
-                        option_spread = contract.get("spread_pct", 0.005)
-                        option_vol = contract.get("ce_volume" if option_type == "CE" else "pe_volume", 1000)
                         exit_bid = contract.get("ce_bid" if option_type == "CE" else "pe_bid", 0.0) or 0.0
                         break
 
                 if option_ltp <= 0.0:
-                    # Fallback to Black-Scholes estimate
                     from signals.greeks import calculate_black_scholes_price
                     opt_type = "CE" if "CALL" in trade.direction else "PE"
                     option_ltp = calculate_black_scholes_price(spot_price, strike_num, 3.0/365.0, 0.07, 0.15, opt_type)
                     exit_bid = option_ltp - 0.5
 
-                trade.current_price = option_ltp
-
-                # Continuously track MFE (Max Favorable Excursion) & MAE (Max Adverse Excursion)
-                unrealized_diff = option_ltp - trade.entry_price
-                trade.mfe = max(trade.mfe or 0.0, unrealized_diff if unrealized_diff > 0 else 0.0)
-                trade.mae = max(trade.mae or 0.0, -unrealized_diff if unrealized_diff < 0 else 0.0)
-
-                # 3. ATR-based Trailing Stop updates (at 2x ATR distance)
-                if "CALL" in trade.direction:
-                    spot_trailing_stop = spot_price - 2 * atr
-                    projected_sl = trade.entry_price - abs(option_delta) * (spot_df.iloc[0]["Close"] - spot_trailing_stop)
-                    if projected_sl > trade.stop_loss:
-                        trade.stop_loss = round(projected_sl, 2)
-                else:
-                    spot_trailing_stop = spot_price + 2 * atr
-                    projected_sl = trade.entry_price - abs(option_delta) * (spot_trailing_stop - spot_df.iloc[0]["Close"])
-                    if projected_sl > trade.stop_loss:
-                        trade.stop_loss = round(projected_sl, 2)
-
-                # Exit fill formulation (Bid - Slippage for option selling)
-                slippage_pct_val = trade.slippage_pct or 0.5
-                slippage_amt = (slippage_pct_val / 100.0) * option_ltp
-                
-                if exit_bid > 0.0:
-                    exit_fill_price = exit_bid - slippage_amt
-                else:
-                    exit_fill_price = option_ltp - slippage_amt
-                exit_fill_price = round(max(0.1, exit_fill_price), 2)
-
-                # 4. Check Stop Loss
-                if option_ltp <= trade.stop_loss:
-                    qty_to_close = trade.qty
-                    trade.exit_reason = "SL_EXIT"
-                    
-                    # Exit transaction costs (Brokerage: ₹20, STT: 0.0625% on sell premium, Exchange charges: 0.053%, GST: 18%)
-                    brokerage_val = 20.0
-                    stt_val = round(0.000625 * exit_fill_price * qty_to_close, 2)
-                    exchange_charges_val = round(0.00053 * exit_fill_price * qty_to_close, 2)
-                    gst_val = round(0.18 * (brokerage_val + exchange_charges_val), 2)
-                    exit_costs = round(brokerage_val + stt_val + exchange_charges_val + gst_val, 2)
-
-                    trade.brokerage += brokerage_val
-                    trade.stt += stt_val
-                    trade.exchange_charges += exchange_charges_val
-                    trade.gst += gst_val
-                    trade.total_transaction_cost += exit_costs
-
-                    gross_pnl = round((exit_fill_price - trade.entry_price) * qty_to_close, 2)
-                    trade.gross_pnl += gross_pnl
-                    trade.qty = 0
-                    
-                    trade.net_pnl = round(trade.gross_pnl - trade.total_transaction_cost, 2)
-                    trade.pnl = trade.net_pnl
-                    
-                    initial_investment = trade.entry_price * trade.initial_qty
-                    trade.roi = round(((trade.pnl / initial_investment) * 100.0) if initial_investment > 0 else 0.0, 2)
-                    trade.status = "CLOSED"
-                    trade.exit_time = datetime.now(timezone.utc)
-                    db.commit()
-
-                    msg = (
-                        f"🛑 *STOP LOSS HIT* (40/30/30 Exits)\n\n"
-                        f"Contract: `{trade.option_contract}`\n"
-                        f"Remaining Qty Closed: `{qty_to_close}`\n"
-                        f"Exit Fill Price: ₹{exit_fill_price:.2f} (Entry Fill: ₹{trade.entry_price:.2f})\n"
-                        f"Gross P&L: ₹{trade.gross_pnl:.2f}\n"
-                        f"Transaction Costs: ₹{trade.total_transaction_cost:.2f}\n"
-                        f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
-                        f"ROI: *{trade.roi}%*"
-                    )
-                    if chat_id:
-                        send_telegram_alert(msg, chat_id)
-                    continue
-
-                # 5. Target 1 Check (Book 40% initial_qty, Move SL to Break-even)
-                if not trade.partial_exit_1 and option_ltp >= trade.target_1:
-                    trade.partial_exit_1 = True
-                    qty_to_close = int(trade.initial_qty * 0.40)
-                    if qty_to_close <= 0:
-                        qty_to_close = trade.qty // 2
-                    
-                    brokerage_val = 20.0
-                    stt_val = round(0.000625 * exit_fill_price * qty_to_close, 2)
-                    exchange_charges_val = round(0.00053 * exit_fill_price * qty_to_close, 2)
-                    gst_val = round(0.18 * (brokerage_val + exchange_charges_val), 2)
-                    exit_costs = round(brokerage_val + stt_val + exchange_charges_val + gst_val, 2)
-
-                    trade.brokerage += brokerage_val
-                    trade.stt += stt_val
-                    trade.exchange_charges += exchange_charges_val
-                    trade.gst += gst_val
-                    trade.total_transaction_cost += exit_costs
-
-                    gross_pnl = round((exit_fill_price - trade.entry_price) * qty_to_close, 2)
-                    trade.gross_pnl += gross_pnl
-                    trade.qty -= qty_to_close
-                    
-                    trade.net_pnl = round(trade.gross_pnl - trade.total_transaction_cost, 2)
-                    trade.pnl = trade.net_pnl
-
-                    # Move Stop Loss to break-even premium
-                    trade.stop_loss = trade.entry_price
-                    db.commit()
-
-                    msg = (
-                        f"🎯 *TARGET 1 HIT (+30%)*\n\n"
-                        f"Contract: `{trade.option_contract}`\n"
-                        f"Booked 40% position ({qty_to_close} Qty) at Fill: ₹{exit_fill_price:.2f}\n"
-                        f"Stop Loss moved to Break-even: ₹{trade.entry_price:.2f}\n"
-                        f"Net P&L (Cumulative): *₹{trade.pnl:,.2f}*"
-                    )
-                    if chat_id:
-                        send_telegram_alert(msg, chat_id)
-
-                # 6. Target 2 Check (Book additional 30% initial_qty, Trail SL to Target 1)
-                if trade.partial_exit_1 and not trade.partial_exit_2 and option_ltp >= trade.target_2:
-                    trade.partial_exit_2 = True
-                    qty_to_close = int(trade.initial_qty * 0.30)
-                    if qty_to_close <= 0:
-                        qty_to_close = trade.qty // 2
-                        
-                    brokerage_val = 20.0
-                    stt_val = round(0.000625 * exit_fill_price * qty_to_close, 2)
-                    exchange_charges_val = round(0.00053 * exit_fill_price * qty_to_close, 2)
-                    gst_val = round(0.18 * (brokerage_val + exchange_charges_val), 2)
-                    exit_costs = round(brokerage_val + stt_val + exchange_charges_val + gst_val, 2)
-
-                    trade.brokerage += brokerage_val
-                    trade.stt += stt_val
-                    trade.exchange_charges += exchange_charges_val
-                    trade.gst += gst_val
-                    trade.total_transaction_cost += exit_costs
-
-                    gross_pnl = round((exit_fill_price - trade.entry_price) * qty_to_close, 2)
-                    trade.gross_pnl += gross_pnl
-                    trade.qty -= qty_to_close
-                    
-                    trade.net_pnl = round(trade.gross_pnl - trade.total_transaction_cost, 2)
-                    trade.pnl = trade.net_pnl
-
-                    # Trail Stop Loss to Target 1 premium
-                    trade.stop_loss = trade.target_1
-                    db.commit()
-
-                    msg = (
-                        f"🎯 *TARGET 2 HIT (+60%)*\n\n"
-                        f"Contract: `{trade.option_contract}`\n"
-                        f"Booked additional 30% position ({qty_to_close} Qty) at Fill: ₹{exit_fill_price:.2f}\n"
-                        f"Stop Loss trailed to Target 1: ₹{trade.target_1:.2f}\n"
-                        f"Net P&L (Cumulative): *₹{trade.pnl:,.2f}*"
-                    )
-                    if chat_id:
-                        send_telegram_alert(msg, chat_id)
-
-                # 7. Target 3 Check (Close remaining position)
-                if trade.partial_exit_2 and option_ltp >= trade.target_3:
-                    qty_to_close = trade.qty
-                    
-                    brokerage_val = 20.0
-                    stt_val = round(0.000625 * exit_fill_price * qty_to_close, 2)
-                    exchange_charges_val = round(0.00053 * exit_fill_price * qty_to_close, 2)
-                    gst_val = round(0.18 * (brokerage_val + exchange_charges_val), 2)
-                    exit_costs = round(brokerage_val + stt_val + exchange_charges_val + gst_val, 2)
-
-                    trade.brokerage += brokerage_val
-                    trade.stt += stt_val
-                    trade.exchange_charges += exchange_charges_val
-                    trade.gst += gst_val
-                    trade.total_transaction_cost += exit_costs
-
-                    gross_pnl = round((exit_fill_price - trade.entry_price) * qty_to_close, 2)
-                    trade.gross_pnl += gross_pnl
-                    trade.qty = 0
-                    
-                    trade.net_pnl = round(trade.gross_pnl - trade.total_transaction_cost, 2)
-                    trade.pnl = trade.net_pnl
-                    
-                    initial_investment = trade.entry_price * trade.initial_qty
-                    trade.roi = round(((trade.pnl / initial_investment) * 100.0) if initial_investment > 0 else 0.0, 2)
-                    trade.exit_reason = "TP_EXIT"
-                    trade.status = "CLOSED"
-                    trade.exit_time = datetime.now(timezone.utc)
-                    db.commit()
-
-                    msg = (
-                        f"🏆 *TARGET 3 HIT (+100%)*\n\n"
-                        f"Contract: `{trade.option_contract}`\n"
-                        f"Remaining 30% position closed at Fill: ₹{exit_fill_price:.2f}\n"
-                        f"Gross P&L: ₹{trade.gross_pnl:.2f}\n"
-                        f"Transaction Costs: ₹{trade.total_transaction_cost:.2f}\n"
-                        f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
-                        f"ROI: *{trade.roi}%*"
-                    )
-                    if chat_id:
-                        send_telegram_alert(msg, chat_id)
-                    continue
-
-                # 8. Check TIME_EXIT_RULE
                 now_utc = datetime.now(timezone.utc)
-                entry_utc = trade.entry_time.replace(tzinfo=timezone.utc) if (trade.entry_time and trade.entry_time.tzinfo is None) else (trade.entry_time or now_utc)
-                duration_mins = (now_utc - entry_utc).total_seconds() / 60.0
-                max_hold = trade.max_holding_time_minutes or 5
+                events = self.process_tick_exit_logic(
+                    trade=trade,
+                    option_ltp=option_ltp,
+                    spot_price=spot_price,
+                    atr=atr,
+                    current_time=now_utc,
+                    option_delta=option_delta,
+                    spot_entry_price=float(spot_df.iloc[0]["Close"]) if not spot_df.empty else None,
+                    slippage_pct=trade.slippage_pct or 0.5,
+                    exit_bid=exit_bid,
+                    max_hold_mins=trade.max_holding_time_minutes
+                )
+                db.commit()
 
-                if duration_mins >= max_hold and trade.status == "ACTIVE" and trade.qty > 0:
-                    qty_to_close = trade.qty
-                    brokerage_val = 20.0
-                    stt_val = round(0.000625 * exit_fill_price * qty_to_close, 2)
-                    exchange_charges_val = round(0.00053 * exit_fill_price * qty_to_close, 2)
-                    gst_val = round(0.18 * (brokerage_val + exchange_charges_val), 2)
-                    exit_costs = round(brokerage_val + stt_val + exchange_charges_val + gst_val, 2)
-
-                    trade.brokerage += brokerage_val
-                    trade.stt += stt_val
-                    trade.exchange_charges += exchange_charges_val
-                    trade.gst += gst_val
-                    trade.total_transaction_cost += exit_costs
-
-                    gross_pnl = round((exit_fill_price - trade.entry_price) * qty_to_close, 2)
-                    trade.gross_pnl += gross_pnl
-                    trade.qty = 0
-                    trade.net_pnl = round(trade.gross_pnl - trade.total_transaction_cost, 2)
-                    trade.pnl = trade.net_pnl
-                    initial_investment = trade.entry_price * trade.initial_qty
-                    trade.roi = round(((trade.pnl / initial_investment) * 100.0) if initial_investment > 0 else 0.0, 2)
-                    trade.status = "CLOSED"
-                    trade.exit_time = now_utc
-
-                    if option_ltp >= trade.target_1:
-                        trade.exit_reason = "TP_EXIT"
-                    elif option_ltp <= trade.stop_loss:
-                        trade.exit_reason = "SL_EXIT"
-                    else:
-                        trade.exit_reason = "TIME_EXIT"
-
-                    db.commit()
-
-                    msg = (
-                        f"⏱️ *{trade.exit_reason} (Holding Time Limit {max_hold}m Reached)*\n\n"
-                        f"Contract: `{trade.option_contract}`\n"
-                        f"Remaining Qty Closed: `{qty_to_close}`\n"
-                        f"Exit Fill Price: ₹{exit_fill_price:.2f} (Entry: ₹{trade.entry_price:.2f})\n"
-                        f"MFE (Max Gain): +₹{trade.mfe:.2f} | MAE (Max Drawdown): -₹{trade.mae:.2f}\n"
-                        f"Holding Duration: {duration_mins:.1f} minutes\n"
-                        f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
-                        f"ROI: *{trade.roi}%*"
-                    )
-                    if chat_id:
-                        send_telegram_alert(msg, chat_id)
-                    continue
+                for evt in events:
+                    ev_type = evt.get("event")
+                    fill_p = evt.get("fill_price", option_ltp)
+                    q = evt.get("qty", 0)
+                    if ev_type == "T1_PARTIAL":
+                        msg = (
+                            f"🎯 *TARGET 1 HIT (+30%)*\n\n"
+                            f"Contract: `{trade.option_contract}`\n"
+                            f"Booked 40% position ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
+                            f"Stop Loss moved to Break-even: ₹{trade.entry_price:.2f}\n"
+                            f"Net P&L (Cumulative): *₹{trade.pnl:,.2f}*"
+                        )
+                        dispatch_alert(msg)
+                    elif ev_type == "T2_PARTIAL":
+                        msg = (
+                            f"🎯 *TARGET 2 HIT (+60%)*\n\n"
+                            f"Contract: `{trade.option_contract}`\n"
+                            f"Booked additional 30% position ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
+                            f"Stop Loss trailed to Target 1: ₹{trade.target_1:.2f}\n"
+                            f"Net P&L (Cumulative): *₹{trade.pnl:,.2f}*"
+                        )
+                        dispatch_alert(msg)
+                    elif ev_type == "TP_EXIT":
+                        msg = (
+                            f"🏆 *TARGET 3 HIT (+100%)*\n\n"
+                            f"Contract: `{trade.option_contract}`\n"
+                            f"Remaining position closed at Fill: ₹{fill_p:.2f}\n"
+                            f"Gross P&L: ₹{trade.gross_pnl:.2f}\n"
+                            f"Transaction Costs: ₹{trade.total_transaction_cost:.2f}\n"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
+                            f"ROI: *{trade.roi}%*"
+                        )
+                        dispatch_alert(msg)
+                    elif ev_type in ["TIME_EXIT", "EOD_SQUAREOFF"]:
+                        dur = (now_utc - (trade.entry_time.replace(tzinfo=timezone.utc) if trade.entry_time and trade.entry_time.tzinfo is None else trade.entry_time or now_utc)).total_seconds() / 60.0
+                        msg = (
+                            f"⏱️ *{ev_type}*\n\n"
+                            f"Contract: `{trade.option_contract}`\n"
+                            f"Closed Qty: `{q}` at Fill: ₹{fill_p:.2f}\n"
+                            f"Holding Duration: {dur:.1f} minutes\n"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
+                            f"ROI: *{trade.roi}%*"
+                        )
+                        dispatch_alert(msg)
+                    elif ev_type == "SL_EXIT":
+                        logger.info(f"SL_EXIT for {trade.option_contract} at {fill_p:.2f}. Position closed.")
+                        msg = (
+                            f"🛑 *STOP LOSS HIT*\n\n"
+                            f"Contract: `{trade.option_contract}`\n"
+                            f"Position closed ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
+                            f"Stop Loss Trigger: ₹{trade.stop_loss:.2f}\n"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
+                            f"ROI: *{trade.roi}%*"
+                        )
+                        dispatch_alert(msg)
+                    elif ev_type == "TRAILED_SL_EXIT":
+                        logger.info(f"TRAILED_SL_EXIT for {trade.option_contract} at {fill_p:.2f}. Position closed.")
+                        msg = (
+                            f"🛡️ *TRAILED STOP LOSS HIT (PROFIT SECURED)*\n\n"
+                            f"Contract: `{trade.option_contract}`\n"
+                            f"Position closed ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
+                            f"Trailed SL Trigger: ₹{trade.stop_loss:.2f}\n"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
+                            f"ROI: *{trade.roi}%*"
+                        )
+                        dispatch_alert(msg)
 
             except Exception as e:
                 logger.error(f"Error updating paper trade {trade.id}: {e}")
+
+    def process_tick_exit_logic(
+        self,
+        trade: Any,
+        option_ltp: float,
+        spot_price: float,
+        atr: float,
+        current_time: datetime,
+        option_high: Optional[float] = None,
+        option_low: Optional[float] = None,
+        option_delta: float = 0.55,
+        spot_entry_price: Optional[float] = None,
+        slippage_pct: float = 0.25,
+        exit_bid: float = 0.0,
+        is_eod: bool = False,
+        max_hold_mins: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Reusable, authoritative trade exit & partial booking management engine.
+        Processes a single price tick or historical 1M bar:
+        - Tracks MFE / MAE continuously.
+        - Updates dynamic ATR trailing stop.
+        - Target 1: Books 40% initial_qty at Target 1, moves Stop Loss to Break-even (entry_price).
+        - Target 2: Books 30% initial_qty at Target 2, trails Stop Loss to Target 1.
+        - Target 3: Closes remaining 30% position at Target 3 (TP_EXIT).
+        - Stop-out: Closes remaining quantity on stop loss (SL_EXIT or TRAILED_SL_EXIT).
+        - EOD / Time Exit: Squares off position at session close.
+        Computes statutory Indian brokerage, STT, turnover, GST, and slippage on every closed slice.
+        """
+        events = []
+        if trade.status != "ACTIVE" or trade.qty <= 0:
+            return events
+
+        high_val = option_high if option_high is not None else option_ltp
+        low_val = option_low if option_low is not None else option_ltp
+
+        trade.current_price = option_ltp
+
+        # 1. Track MFE & MAE
+        unrealized_high = high_val - trade.entry_price
+        unrealized_low = low_val - trade.entry_price
+        trade.mfe = max(trade.mfe or 0.0, unrealized_high if unrealized_high > 0 else 0.0)
+        trade.mae = max(trade.mae or 0.0, -unrealized_low if unrealized_low < 0 else 0.0)
+
+        def _calc_fill(price: float) -> float:
+            if exit_bid > 0.0:
+                base = exit_bid
+            else:
+                base = price
+            slip_amt = (slippage_pct / 100.0) * base
+            return round(max(0.1, base - slip_amt), 2)
+
+        def _execute_slice(price_trigger: float, qty_to_close: int, reason: str):
+            fill_price = _calc_fill(price_trigger)
+            brokerage_val = 20.0
+            stt_val = round(0.000625 * fill_price * qty_to_close, 2)
+            exchange_charges_val = round(0.00053 * fill_price * qty_to_close, 2)
+            gst_val = round(0.18 * (brokerage_val + exchange_charges_val), 2)
+            slice_costs = round(brokerage_val + stt_val + exchange_charges_val + gst_val, 2)
+
+            trade.brokerage = (trade.brokerage or 0.0) + brokerage_val
+            trade.stt = (trade.stt or 0.0) + stt_val
+            trade.exchange_charges = (trade.exchange_charges or 0.0) + exchange_charges_val
+            trade.gst = (trade.gst or 0.0) + gst_val
+            trade.total_transaction_cost = (trade.total_transaction_cost or 0.0) + slice_costs
+
+            slice_gross = round((fill_price - trade.entry_price) * qty_to_close, 2)
+            trade.gross_pnl = (trade.gross_pnl or 0.0) + slice_gross
+            trade.qty -= qty_to_close
+            trade.net_pnl = round(trade.gross_pnl - trade.total_transaction_cost, 2)
+            trade.pnl = trade.net_pnl
+
+            evt = {
+                "event": reason,
+                "qty": qty_to_close,
+                "fill_price": fill_price,
+                "trigger_price": price_trigger,
+                "gross_pnl": slice_gross,
+                "costs": slice_costs,
+                "time": current_time
+            }
+            events.append(evt)
+            return evt
+
+        # 2. EOD Auto-squareoff (Mandatory session close)
+        if is_eod:
+            _execute_slice(option_ltp, trade.qty, "EOD_SQUAREOFF")
+            trade.status = "CLOSED"
+            trade.exit_reason = "EOD_SQUAREOFF"
+            trade.exit_time = current_time
+            trade.exit_price = _calc_fill(option_ltp)
+            initial_inv = trade.entry_price * trade.initial_qty
+            trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+            return events
+
+        # 3. Stop Loss Check (Conservative deterministic intrabar rule: SL evaluated before Targets)
+        # If candle touches both SL and Target within the same bar, SL is executed first.
+        if low_val <= trade.stop_loss:
+            reason = "TRAILED_SL_EXIT" if trade.partial_exit_1 else "SL_EXIT"
+            _execute_slice(trade.stop_loss, trade.qty, reason)
+            trade.status = "CLOSED"
+            trade.exit_reason = reason
+            trade.exit_time = current_time
+            trade.exit_price = _calc_fill(trade.stop_loss)
+            initial_inv = trade.entry_price * trade.initial_qty
+            trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+            return events
+
+        # 4. Target 1 Check (Book 40% initial_qty, Move SL to Break-even)
+        if not trade.partial_exit_1 and trade.target_1 and high_val >= trade.target_1:
+            trade.partial_exit_1 = True
+            qty_t1 = int(trade.initial_qty * 0.40)
+            if qty_t1 <= 0 or qty_t1 > trade.qty:
+                qty_t1 = trade.qty // 2
+            if qty_t1 > 0:
+                _execute_slice(trade.target_1, qty_t1, "T1_PARTIAL")
+                trade.stop_loss = max(trade.stop_loss, trade.entry_price)
+
+        # 5. Target 2 Check (Book 30% initial_qty, Trail SL to Target 1)
+        if trade.partial_exit_1 and not trade.partial_exit_2 and trade.target_2 and high_val >= trade.target_2:
+            trade.partial_exit_2 = True
+            qty_t2 = int(trade.initial_qty * 0.30)
+            if qty_t2 <= 0 or qty_t2 > trade.qty:
+                qty_t2 = trade.qty // 2
+            if qty_t2 > 0:
+                _execute_slice(trade.target_2, qty_t2, "T2_PARTIAL")
+                trade.stop_loss = max(trade.stop_loss, trade.target_1)
+
+        # 6. Target 3 Check (Close remaining 30% position)
+        if trade.partial_exit_2 and trade.target_3 and high_val >= trade.target_3:
+            _execute_slice(trade.target_3, trade.qty, "TP_EXIT")
+            trade.status = "CLOSED"
+            trade.exit_reason = "TP_EXIT"
+            trade.exit_time = current_time
+            trade.exit_price = _calc_fill(trade.target_3)
+            initial_inv = trade.entry_price * trade.initial_qty
+            trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+            return events
+
+        # 7. Dynamic ATR Trailing Stop updates (Allowed ONLY AFTER T1 has been reached)
+        if trade.partial_exit_1 and trade.status == "ACTIVE" and trade.qty > 0:
+            ref_spot = spot_entry_price if spot_entry_price is not None else spot_price
+            if "CALL" in trade.direction:
+                spot_trailing_stop = spot_price - 2.0 * atr
+                if spot_trailing_stop > ref_spot:
+                    projected_sl = trade.entry_price + abs(option_delta) * (spot_trailing_stop - ref_spot)
+                    if projected_sl > trade.stop_loss:
+                        trade.stop_loss = round(projected_sl, 2)
+            else:
+                spot_trailing_stop = spot_price + 2.0 * atr
+                if spot_trailing_stop < ref_spot:
+                    projected_sl = trade.entry_price + abs(option_delta) * (ref_spot - spot_trailing_stop)
+                    if projected_sl > trade.stop_loss:
+                        trade.stop_loss = round(projected_sl, 2)
+
+        # 8. Structure-Based & Extended Holding Time Window (15 - 30 minutes)
+        if max_hold_mins is not None and trade.entry_time is not None:
+            entry_t = trade.entry_time.replace(tzinfo=timezone.utc) if trade.entry_time.tzinfo is None else trade.entry_time
+            curr_t = current_time.replace(tzinfo=timezone.utc) if current_time.tzinfo is None else current_time
+            dur_mins = (curr_t - entry_t).total_seconds() / 60.0
+            
+            # Enforce minimum 15m structural maturation window: do NOT exit prematurely under 15m on time
+            effective_max_hold = max(15, max_hold_mins)
+            
+            # If trade has surpassed max holding window (e.g. 25-30m)
+            if dur_mins >= effective_max_hold and trade.qty > 0:
+                # If trade is actively in profit, allow up to 35m unless invalidated by SL
+                if (trade.current_price and trade.current_price > trade.entry_price) and dur_mins < 35.0:
+                    pass  # Let winning trend continue running to targets
+                else:
+                    _execute_slice(option_ltp, trade.qty, "TIME_EXIT")
+                    trade.status = "CLOSED"
+                    trade.exit_reason = "TIME_EXIT"
+                    trade.exit_time = current_time
+                    trade.exit_price = _calc_fill(option_ltp)
+                    initial_inv = trade.entry_price * trade.initial_qty
+                    trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+                    return events
+
+        return events

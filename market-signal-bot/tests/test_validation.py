@@ -40,13 +40,13 @@ def test_missing_bid_ask_fills():
     assert sell_fill_fallback == 119.40
 
 def test_transaction_costs_gross_net_pnl():
-    qty = 150 # 2 lots of NIFTY
+    qty = 130 # 2 lots of NIFTY (65 per lot)
     entry_fill = 121.10
     exit_fill = 135.00
     
     # Gross P&L
     gross_pnl = (exit_fill - entry_fill) * qty
-    assert gross_pnl == pytest.approx(2085.0)
+    assert gross_pnl == pytest.approx(1807.0)
     
     # Transaction costs calculations (Brokerage ₹40, STT 0.0625%, exchange charges 0.053%, GST 18%)
     brokerage_entry = 20.0

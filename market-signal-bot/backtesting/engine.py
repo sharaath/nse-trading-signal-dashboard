@@ -198,11 +198,15 @@ class HistoricalBacktester:
                     opt_risk = delta * spot_risk
                     
                     stop_loss = max(entry_premium * 0.70, entry_premium - opt_risk)
-                    target_1 = entry_premium + opt_risk * 1.5
+                    target_1 = entry_premium + opt_risk * 1.25
                     target_2 = entry_premium + opt_risk * 3.0
                     target_3 = entry_premium + opt_risk * 5.0
                     
-                    lot_size = 75 if self.symbol == "NIFTY" else (15 if self.symbol == "BANKNIFTY" else 10)
+                    from db.instruments import get_lot_size
+                    try:
+                        lot_size = get_lot_size(self.symbol)
+                    except ValueError:
+                        lot_size = 65
                     qty = lot_size * 2
                     
                     active_trade = {

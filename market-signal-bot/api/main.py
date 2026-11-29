@@ -1,4 +1,5 @@
 import os
+os.environ["DISABLE_API_WEBSOCKET"] = "true"
 import asyncio
 import numpy as np
 from fastapi import FastAPI, Depends, HTTPException, Query
@@ -11,6 +12,7 @@ from contextlib import asynccontextmanager
 from pydantic import BaseModel, ConfigDict
 from typing import List, Optional, Dict, Any
 from telegram import Update
+from telegram.request import HTTPXRequest
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 from apscheduler.schedulers.background import BackgroundScheduler
 from signals.providers import get_data_provider
@@ -19,7 +21,7 @@ from signals.providers.realtime_provider import RealTimeMarketDataProvider
 from db.database import get_db, SessionLocal, validate_paper_mode
 validate_paper_mode()
 from db.models import SignalHistory, UserSubscription, StrategyState, init_db, OptionMomentumHistory, PaperTrade, SystemSettings, DataQuality
-from db.instruments import INSTRUMENTS_REGISTRY, get_grouped_instruments, get_instrument_metadata
+from db.instruments import INSTRUMENTS_REGISTRY, get_grouped_instruments, get_instrument_metadata, get_lot_size
 from signals.option_chain_provider import NSEOptionChainProvider
 from worker.main import run_market_scan, TELEGRAM_BOT_TOKEN, PERSONAL_USE_ONLY
 
@@ -295,12 +297,14 @@ async def lifespan(app: FastAPI):
             db.add(StrategyState(strategy_name=s, is_enabled=True))
         db.commit()
         
-    # Seed initial DataQuality cache at startup
-    try:
-        from worker.main import perform_market_audit
-        perform_market_audit(db)
-    except Exception as e:
-        print(f"Error seeding initial DataQuality cache: {e}")
+    import sys
+    # Seed initial DataQuality cache at startup (skip network calls in pytest)
+    if "pytest" not in sys.modules:
+        try:
+            from worker.main import perform_market_audit
+            perform_market_audit(db)
+        except Exception as e:
+            print(f"Error seeding initial DataQuality cache: {e}")
         
     db.close()
     
@@ -310,13 +314,17 @@ async def lifespan(app: FastAPI):
         print("Note that public distribution of trading recommendations in India may require SEBI registration.")
         print("="*80 + "\n")
 
-    import sys
     # 1. Start APScheduler Background Polling (Only if enabled or running in unit test)
     enable_api_scanner = os.environ.get("ENABLE_API_SCANNER", "false").lower() == "true" or "pytest" in sys.modules
     if enable_api_scanner:
         scheduler = BackgroundScheduler(timezone=IST)
-        # Runs the unified scanner tick every 1 minute
-        scheduler.add_job(run_market_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
+        # Runs the unified scanner tick every 1 minute (defer first run during pytest)
+        scheduler.add_job(
+            run_market_scan,
+            'interval',
+            minutes=1,
+            next_run_time=None if "pytest" in sys.modules else datetime.now(IST)
+        )
         scheduler.start()
         app.state.scheduler = scheduler
         print("API Lifespan: Background scanning scheduler started.")
@@ -327,17 +335,31 @@ async def lifespan(app: FastAPI):
     # 2. Start Telegram Bot Async Polling (Only if explicitly enabled, preventing conflicts with bot service)
     enable_telegram_in_api = os.environ.get("ENABLE_TELEGRAM_IN_API", "false").lower() == "true"
     if enable_telegram_in_api and TELEGRAM_BOT_TOKEN:
-        tg_app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+        proxy_url = os.environ.get("TELEGRAM_PROXY_URL") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+        req_kwargs = {
+            "connect_timeout": float(os.environ.get("TELEGRAM_CONNECT_TIMEOUT", "15.0")),
+            "read_timeout": float(os.environ.get("TELEGRAM_READ_TIMEOUT", "20.0")),
+            "write_timeout": float(os.environ.get("TELEGRAM_WRITE_TIMEOUT", "20.0")),
+            "pool_timeout": float(os.environ.get("TELEGRAM_POOL_TIMEOUT", "10.0")),
+        }
+        if proxy_url:
+            req_kwargs["proxy_url"] = proxy_url
+        req = HTTPXRequest(**req_kwargs)
+        tg_app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).request(req).build()
         tg_app.add_handler(CommandHandler("start", start_cmd))
         tg_app.add_handler(CommandHandler("subscribe", subscribe_cmd))
         tg_app.add_handler(CommandHandler("unsubscribe", unsubscribe_cmd))
         tg_app.add_handler(CommandHandler("test_alert", test_alert_cmd))
         
-        await tg_app.initialize()
-        await tg_app.start()
-        await tg_app.updater.start_polling()
-        app.state.tg_app = tg_app
-        print("API Lifespan: Telegram Bot listener started in API process.")
+        try:
+            await tg_app.initialize()
+            await tg_app.start()
+            await tg_app.updater.start_polling()
+            app.state.tg_app = tg_app
+            print("API Lifespan: Telegram Bot listener started in API process.")
+        except Exception as e:
+            print(f"API Lifespan: Failed to start Telegram Bot polling: {e}")
+            app.state.tg_app = None
     else:
         app.state.tg_app = None
 
@@ -347,7 +369,8 @@ async def lifespan(app: FastAPI):
     # Stop scheduler
     scheduler = getattr(app.state, "scheduler", None)
     if scheduler:
-        scheduler.shutdown()
+        import sys
+        scheduler.shutdown(wait=False if "pytest" in sys.modules else True)
         print("API Lifespan: Background scanner stopped.")
         
     # Stop Telegram Bot
@@ -408,8 +431,10 @@ class OptionMomentumResponse(BaseModel):
     old_premium: float
     new_premium: float
     pct_change: float
+    day_pct_change: Optional[float] = None
     oi_change: int
     volume: int
+    interval_volume: Optional[int] = 0
     spot_price: float
     data_source: str = "live"
     timestamp: datetime
@@ -471,8 +496,11 @@ def get_option_chain(symbol: str = Query("NIFTY", description="Symbol e.g. NIFTY
 @app.post("/options/profit", response_model=OptionProfitResponse)
 def calculate_option_profit(req: OptionProfitRequest):
     """Calculates lot size, total investment, profit per lot, total profit, and ROI %."""
-    meta = get_instrument_metadata(req.symbol)
-    lot_size = meta.get("lot_size", 75 if "NIFTY" in req.symbol.upper() and "BANK" not in req.symbol.upper() else 15)
+    try:
+        lot_size = get_lot_size(req.symbol)
+    except ValueError:
+        meta = get_instrument_metadata(req.symbol)
+        lot_size = meta.get("lot_size", 65)
     
     lots = max(1, req.quantity_lots)
     total_shares = lots * lot_size
@@ -542,6 +570,257 @@ def get_signals_history(
     
     return records
 
+@app.get("/stocks/analyze")
+def analyze_stock_symbol(symbol: str = Query(..., description="Stock or Index symbol, e.g. IPO, RELIANCE, TCS, INFY, ^NSEI")):
+    """
+    On-demand technical and algorithmic analysis for ANY Indian equity (NSE/BSE), newly listed IPO, or global ticker.
+    Automatically resolves candidates (e.g. .NS, direct ticker, .BO, or Yahoo Search) and calculates technicals.
+    """
+    import yfinance as yf
+    import ta
+    import pandas as pd
+    import math
+
+    clean_sym = symbol.strip().upper()
+    candidates = []
+
+    # 1. If user typed a multi-word name (e.g. 'VISHAL NIRMITI', 'TATA MOTORS'), search Yahoo API first to get official ticker
+    if " " in clean_sym or len(clean_sym) > 9:
+        try:
+            import urllib.request, json, urllib.parse
+            url = f"https://query2.finance.yahoo.com/v1/finance/search?q={urllib.parse.quote(clean_sym)}&quotesCount=6"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                search_data = json.loads(resp.read().decode())
+                for q in search_data.get("quotes", []):
+                    sym_cand = q.get("symbol")
+                    if sym_cand and sym_cand not in candidates:
+                        candidates.append(sym_cand)
+        except Exception:
+            pass
+
+    if clean_sym.startswith("^") or "." in clean_sym or "=" in clean_sym:
+        if clean_sym not in candidates:
+            candidates.append(clean_sym)
+    else:
+        # Standard index aliases
+        if clean_sym in ["NIFTY", "NIFTY50", "NIFTY 50", "NSEI"]:
+            candidates.append("^NSEI")
+        elif clean_sym in ["BANKNIFTY", "BANK NIFTY", "NSEBANK"]:
+            candidates.append("^NSEBANK")
+        elif clean_sym in ["SENSEX", "BSESN"]:
+            candidates.append("^BSESN")
+        else:
+            candidates.append(f"{clean_sym}.NS")   # NSE India
+            candidates.append(clean_sym)           # Direct symbol (e.g. IPO, AAPL, TSLA)
+            candidates.append(f"{clean_sym}.BO")   # BSE India
+
+    df = pd.DataFrame()
+    resolved_ticker = clean_sym
+
+    for cand in candidates:
+        try:
+            temp_df = yf.download(cand, period="5d", interval="15m", progress=False)
+            if not temp_df.empty and len(temp_df) >= 2:
+                df = temp_df
+                resolved_ticker = cand
+                break
+            temp_df = yf.download(cand, period="1mo", interval="1d", progress=False)
+            if not temp_df.empty and len(temp_df) >= 2:
+                df = temp_df
+                resolved_ticker = cand
+                break
+            temp_df = yf.download(cand, period="max", interval="1d", progress=False)
+            if not temp_df.empty and len(temp_df) >= 2:
+                df = temp_df
+                resolved_ticker = cand
+                break
+        except Exception:
+            continue
+
+    # Fallback: Query Yahoo Search API if direct candidates yielded no data
+    if df.empty:
+        try:
+            import urllib.request, json, urllib.parse
+            url = f"https://query2.finance.yahoo.com/v1/finance/search?q={urllib.parse.quote(clean_sym)}&quotesCount=5"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                search_data = json.loads(resp.read().decode())
+                found_quotes = [q.get("symbol") for q in search_data.get("quotes", []) if q.get("symbol")]
+                for q_sym in found_quotes:
+                    try:
+                        temp_df = yf.download(q_sym, period="5d", interval="15m", progress=False)
+                        if not temp_df.empty and len(temp_df) >= 2:
+                            df = temp_df
+                            resolved_ticker = q_sym
+                            break
+                        temp_df = yf.download(q_sym, period="1mo", interval="1d", progress=False)
+                        if not temp_df.empty and len(temp_df) >= 2:
+                            df = temp_df
+                            resolved_ticker = q_sym
+                            break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+    if df.empty:
+        raise HTTPException(status_code=404, detail=f"No market data found for '{clean_sym}'. Check ticker spelling or market exchange.")
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    close = df["Close"].dropna()
+    high = df["High"].dropna()
+    low = df["Low"].dropna()
+
+    if len(close) < 2:
+        raise HTTPException(status_code=400, detail="Insufficient price bars for analysis.")
+
+    def safe_num(val, default=0.0):
+        try:
+            f = float(val)
+            return default if (math.isnan(f) or math.isinf(f)) else round(f, 2)
+        except Exception:
+            return default
+
+    curr_price = safe_num(close.iloc[-1])
+    prev_close = safe_num(close.iloc[-2]) if len(close) > 1 else curr_price
+    price_change = round(curr_price - prev_close, 2)
+    pct_change = round((price_change / prev_close) * 100, 2) if prev_close > 0 else 0.0
+    day_high = safe_num(high.iloc[-1])
+    day_low = safe_num(low.iloc[-1])
+
+    is_inr = (".NS" in resolved_ticker or ".BO" in resolved_ticker or "^NSE" in resolved_ticker or "^BSE" in resolved_ticker)
+    curr_sym = "₹" if is_inr else "$"
+
+    # Technical Indicators with safe dynamic lookback
+    rsi_val = 50.0
+    if len(close) >= 5:
+        rsi_win = min(14, len(close) - 1)
+        rsi_val = safe_num(ta.momentum.RSIIndicator(close, window=rsi_win).rsi().iloc[-1], default=50.0)
+
+    ema20_win = min(20, len(close) - 1)
+    ema20_val = safe_num(ta.trend.EMAIndicator(close, window=ema20_win).ema_indicator().iloc[-1], default=curr_price)
+
+    ema50_win = min(50, len(close) - 1)
+    ema50_val = safe_num(ta.trend.EMAIndicator(close, window=ema50_win).ema_indicator().iloc[-1], default=ema20_val)
+
+    macd_val = 0.0
+    macd_sig = 0.0
+    if len(close) >= 15:
+        macd_obj = ta.trend.MACD(close)
+        macd_val = safe_num(macd_obj.macd().iloc[-1], default=0.0)
+        macd_sig = safe_num(macd_obj.macd_signal().iloc[-1], default=0.0)
+
+    atr_val = round(curr_price * 0.02, 2)
+    if len(close) >= 5:
+        atr_win = min(14, len(close) - 1)
+        atr_val = safe_num(ta.volatility.AverageTrueRange(high, low, close, window=atr_win).average_true_range().iloc[-1], default=round(curr_price * 0.02, 2))
+    if atr_val <= 0:
+        atr_val = round(curr_price * 0.02, 2)
+
+    # Calculate algorithmic consensus score
+    bull_score = 0
+    bear_score = 0
+    reasons = []
+
+    if curr_price > ema20_val:
+        bull_score += 25
+        reasons.append(f"Price ({curr_sym}{curr_price}) is above short-term EMA ({curr_sym}{ema20_val}) — Bullish Bias")
+    else:
+        bear_score += 25
+        reasons.append(f"Price ({curr_sym}{curr_price}) is below short-term EMA ({curr_sym}{ema20_val}) — Bearish Bias")
+
+    if ema20_val >= ema50_val:
+        bull_score += 25
+        reasons.append("EMA Alignment is Bullish (Fast EMA >= Slow EMA)")
+    else:
+        bear_score += 25
+        reasons.append("EMA Alignment is Bearish (Fast EMA < Slow EMA)")
+
+    if rsi_val > 55 and rsi_val < 70:
+        bull_score += 25
+        reasons.append(f"RSI at {rsi_val} indicates strong upward momentum")
+    elif rsi_val >= 70:
+        bear_score += 15
+        reasons.append(f"RSI at {rsi_val} indicates Overbought condition (Take Profit Caution)")
+    elif rsi_val < 45 and rsi_val > 30:
+        bear_score += 25
+        reasons.append(f"RSI at {rsi_val} indicates downward momentum")
+    elif rsi_val <= 30:
+        bull_score += 15
+        reasons.append(f"RSI at {rsi_val} indicates Oversold territory (Reversal Watch)")
+
+    if macd_val >= macd_sig:
+        bull_score += 25
+        reasons.append(f"MACD line ({macd_val}) >= Signal line ({macd_sig}) — Positive momentum")
+    else:
+        bear_score += 25
+        reasons.append(f"MACD line ({macd_val}) < Signal line ({macd_sig}) — Negative momentum")
+
+    if bull_score >= 60:
+        signal = "BUY"
+        confidence = float(bull_score)
+        target1 = round(curr_price + (atr_val * 1.5), 2)
+        target2 = round(curr_price + (atr_val * 2.5), 2)
+        stop_loss = round(max(0.01, curr_price - (atr_val * 1.0)), 2)
+    elif bear_score >= 60:
+        signal = "SELL"
+        confidence = float(bear_score)
+        target1 = round(max(0.01, curr_price - (atr_val * 1.5)), 2)
+        target2 = round(max(0.01, curr_price - (atr_val * 2.5)), 2)
+        stop_loss = round(curr_price + (atr_val * 1.0), 2)
+    else:
+        signal = "HOLD"
+        confidence = float(max(bull_score, bear_score))
+        target1 = round(curr_price + (atr_val * 1.5), 2)
+        target2 = round(curr_price + (atr_val * 2.5), 2)
+        stop_loss = round(max(0.01, curr_price - (atr_val * 1.0)), 2)
+
+    history_points = []
+    for idx, row in df.tail(60).iterrows():
+        if hasattr(idx, "hour") and idx.hour == 0 and idx.minute == 0:
+            ts_str = idx.strftime("%d %b")
+        elif hasattr(idx, "strftime"):
+            ts_str = idx.strftime("%d %b %H:%M")
+        else:
+            ts_str = str(idx)
+        history_points.append({
+            "timestamp": ts_str,
+            "price": safe_num(row["Close"]),
+            "high": safe_num(row["High"]),
+            "low": safe_num(row["Low"]),
+            "open": safe_num(row["Open"]),
+        })
+
+    return {
+        "symbol": resolved_ticker,
+        "clean_symbol": clean_sym,
+        "currency": curr_sym,
+        "price": curr_price,
+        "price_change": price_change,
+        "pct_change": pct_change,
+        "day_high": day_high,
+        "day_low": day_low,
+        "signal": signal,
+        "confidence": confidence,
+        "reasons": reasons,
+        "target1": target1,
+        "target2": target2,
+        "stop_loss": stop_loss,
+        "risk_reward": 2.0,
+        "indicators": {
+            "rsi": rsi_val,
+            "ema20": ema20_val,
+            "ema50": ema50_val,
+            "macd": macd_val,
+            "macd_signal": macd_sig,
+            "atr": atr_val
+        },
+        "history": history_points
+    }
+
 @app.post("/admin/strategy/toggle")
 def toggle_strategy(payload: StrategyToggle, db: Session = Depends(get_db)):
     strategy = db.query(StrategyState).filter(StrategyState.strategy_name == payload.strategy_name).first()
@@ -582,6 +861,8 @@ def update_setting(payload: SettingUpdate, db: Session = Depends(get_db)):
     else:
         setting.value = payload.value
     db.commit()
+    from config.system_settings import clear_system_settings_cache
+    clear_system_settings_cache()
     return {"status": "success", "key": payload.key, "value": payload.value}
 
 @app.get("/backtest/run")
@@ -637,19 +918,35 @@ def health(db: Session = Depends(get_db)):
 
     from signals.providers import get_data_provider
     provider = get_data_provider()
-    is_realtime = isinstance(provider, RealTimeMarketDataProvider)
+    is_realtime = getattr(provider, "is_realtime", False) or isinstance(provider, RealTimeMarketDataProvider) or hasattr(provider, "websocket_connected")
     connected = provider.is_connected if hasattr(provider, "is_connected") else False
     websocket = provider.websocket_connected if hasattr(provider, "websocket_connected") else False
     auth_failed = getattr(provider, "auth_failed", False)
 
     # Read cached DataQuality statuses
     dqs = db.query(DataQuality).all()
+    has_live_ws = any(dq.data_status == "LIVE" and "websocket_tick" not in (dq.missing_fields or "") for dq in dqs)
+    if os.environ.get("DISABLE_API_WEBSOCKET", "false").lower() == "true":
+        if has_live_ws or (connected and worker_status == "RUNNING"):
+            websocket = True
+            connected = True
+    elif has_live_ws:
+        websocket = True
+        connected = True
+
     markets_status = {}
     overall_eligible = True
     
     data_age = 0.0
     latency_ms = 0.0
     options_status = {}
+
+    # Identify tradable markets (NIFTY, BANK_NIFTY, SENSEX)
+    tradable_markets_cfg = os.environ.get("TRADABLE_MARKETS")
+    if tradable_markets_cfg:
+        tradable_symbols = [x.strip().upper() for x in tradable_markets_cfg.split(",") if x.strip()]
+    else:
+        tradable_symbols = ["NIFTY", "BANK_NIFTY", "SENSEX"]
     
     for dq in dqs:
         if dq.age_seconds > data_age:
@@ -657,12 +954,13 @@ def health(db: Session = Depends(get_db)):
         if dq.latency_ms > latency_ms:
             latency_ms = dq.latency_ms
             
-        if not dq.trading_eligible:
+        if dq.symbol in tradable_symbols and not dq.trading_eligible:
             overall_eligible = False
             
+        opt_missing = any(f in (dq.missing_fields or "") for f in ["option_chain", "option_data", "sensex_options_feed"])
         markets_status[dq.symbol] = {
             "spot": dq.data_status,
-            "option_chain": "LIVE" if dq.data_status in ["LIVE", "SIMULATION"] and "option_chain" not in dq.missing_fields else "UNAVAILABLE",
+            "option_chain": "LIVE" if dq.data_status in ["LIVE", "SIMULATION"] and not opt_missing else "UNAVAILABLE",
             "overall": "GOOD" if dq.trading_eligible else "INSUFFICIENT",
             "trading_eligible": dq.trading_eligible,
             "age_seconds": dq.age_seconds,
@@ -672,7 +970,8 @@ def health(db: Session = Depends(get_db)):
         
     for m in ["NIFTY", "BANK_NIFTY", "SENSEX"]:
         if m not in markets_status:
-            overall_eligible = False
+            if m in tradable_symbols:
+                overall_eligible = False
             markets_status[m] = {
                 "spot": "UNAVAILABLE",
                 "option_chain": "UNAVAILABLE",
@@ -693,22 +992,22 @@ def health(db: Session = Depends(get_db)):
                 markets_status[m]["option_chain"] = "UNAVAILABLE"
                 if auth_failed:
                     markets_status[m]["spot"] = "AUTHENTICATION FAILED"
-                elif not provider.client_id or not provider.secret_key or not provider.access_token:
+                elif (hasattr(provider, "client_id") and not provider.client_id) or (hasattr(provider, "api_key") and not provider.api_key):
                     markets_status[m]["spot"] = "UNCONFIGURED"
                 else:
                     markets_status[m]["spot"] = "DISCONNECTED"
 
     # Options status formulation
     for m in ["NIFTY", "BANK_NIFTY", "SENSEX"]:
-        if m == "SENSEX":
-            options_status[m] = "UNAVAILABLE"
-        elif m in markets_status:
+        if m in markets_status:
             options_status[m] = markets_status[m]["option_chain"]
         else:
             options_status[m] = "UNAVAILABLE"
 
     provider_type = os.environ.get("MARKET_DATA_PROVIDER", "yfinance").lower()
-    provider_name_resolved = "fyers" if is_realtime else provider_type
+    provider_name_resolved = "fyers" if isinstance(provider, RealTimeMarketDataProvider) else (
+        "angelone" if ("angel" in provider_type or "smartapi" in provider_type or "AngelOne" in provider.__class__.__name__) else provider_type
+    )
     
     if is_realtime:
         connection_status = "CONNECTED" if connected else "DISCONNECTED"

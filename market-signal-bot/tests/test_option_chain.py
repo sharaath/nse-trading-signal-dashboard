@@ -22,7 +22,7 @@ def test_get_full_chain():
 
 def test_option_profit_calculator_nifty():
     meta = get_instrument_metadata("^NSEI")
-    lot_size = meta["lot_size"]  # 75
+    lot_size = meta["lot_size"]  # 65
 
     entry_premium = 25.50
     target_premium = 31.88
@@ -34,15 +34,15 @@ def test_option_profit_calculator_nifty():
     total_investment = round(entry_premium * total_shares, 2)
     roi_pct = round(((target_premium - entry_premium) / entry_premium) * 100.0, 2)
 
-    assert lot_size == 75
-    assert profit_per_lot == 478.50
-    assert total_profit == 478.50
-    assert total_investment == 1912.50
+    assert lot_size == 65
+    assert profit_per_lot == 414.70
+    assert total_profit == 414.70
+    assert total_investment == 1657.50
     assert roi_pct == 25.02
 
 def test_option_profit_calculator_banknifty():
     meta = get_instrument_metadata("^NSEBANK")
-    lot_size = meta["lot_size"]  # 15
+    lot_size = meta["lot_size"]  # 30
 
     entry_premium = 100.00
     target_premium = 125.00
@@ -54,8 +54,8 @@ def test_option_profit_calculator_banknifty():
     total_investment = round(entry_premium * total_shares, 2)
     roi_pct = round(((target_premium - entry_premium) / entry_premium) * 100.0, 2)
 
-    assert lot_size == 15
-    assert profit_per_lot == 375.00
-    assert total_profit == 750.00
-    assert total_investment == 3000.00
+    assert lot_size == 30
+    assert profit_per_lot == 750.00
+    assert total_profit == 1500.00
+    assert total_investment == 6000.00
     assert roi_pct == 25.00

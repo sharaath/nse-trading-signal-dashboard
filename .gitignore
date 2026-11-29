@@ -20,4 +20,11 @@ active_intraday_trades.json
 last_signals.json
 last_intraday_signals.json
 daily_scan_report.md
+reports/
+steps/
+*.pkl
+*.joblib
+*.sqlite
+*.sqlite3
+.pytest_cache/
 

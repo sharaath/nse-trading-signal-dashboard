@@ -6,7 +6,7 @@ class InstrumentType(str, Enum):
     INDEX = "INDEX"
 
 INSTRUMENTS_REGISTRY: Dict[str, Dict[str, Any]] = {
-    # --- INDICES ---
+    # --- TRADABLE F&O DERIVATIVE INDICES (Single Source of Truth for Lot Sizes) ---
     "^NSEI": {
         "symbol": "^NSEI",
         "clean_symbol": "NIFTY",
@@ -18,20 +18,7 @@ INSTRUMENTS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "weighting_method": "market-cap",
         "is_tradable_spot": False,
         "derivative_etf": "NIFTY Options / Futures / NIFTYBEES ETF",
-        "lot_size": 75
-    },
-    "^BSESN": {
-        "symbol": "^BSESN",
-        "clean_symbol": "SENSEX",
-        "name": "SENSEX",
-        "instrument_type": InstrumentType.INDEX.value,
-        "exchange": "BSE",
-        "country": "India",
-        "category": "broad",
-        "weighting_method": "market-cap",
-        "is_tradable_spot": False,
-        "derivative_etf": "SENSEX Options / Futures / SENSEXBEES ETF",
-        "lot_size": 10
+        "lot_size": 65
     },
     "^NSEBANK": {
         "symbol": "^NSEBANK",
@@ -44,8 +31,49 @@ INSTRUMENTS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "weighting_method": "market-cap",
         "is_tradable_spot": False,
         "derivative_etf": "BANKNIFTY Options / Futures / BANKBEES ETF",
-        "lot_size": 15
+        "lot_size": 30
     },
+    "^BSESN": {
+        "symbol": "^BSESN",
+        "clean_symbol": "SENSEX",
+        "name": "SENSEX",
+        "instrument_type": InstrumentType.INDEX.value,
+        "exchange": "BSE",
+        "country": "India",
+        "category": "broad",
+        "weighting_method": "market-cap",
+        "is_tradable_spot": False,
+        "derivative_etf": "SENSEX Options / Futures / SENSEXBEES ETF",
+        "lot_size": 20
+    },
+    "FINNIFTY": {
+        "symbol": "FINNIFTY",
+        "clean_symbol": "FINNIFTY",
+        "name": "NIFTY FINANCIAL SERVICES",
+        "instrument_type": InstrumentType.INDEX.value,
+        "exchange": "NSE",
+        "country": "India",
+        "category": "sectoral",
+        "weighting_method": "market-cap",
+        "is_tradable_spot": False,
+        "derivative_etf": "FINNIFTY Options / Futures",
+        "lot_size": 60
+    },
+    "MIDCPNIFTY": {
+        "symbol": "MIDCPNIFTY",
+        "clean_symbol": "MIDCPNIFTY",
+        "name": "NIFTY MIDCAP SELECT",
+        "instrument_type": InstrumentType.INDEX.value,
+        "exchange": "NSE",
+        "country": "India",
+        "category": "sectoral",
+        "weighting_method": "market-cap",
+        "is_tradable_spot": False,
+        "derivative_etf": "MIDCPNIFTY Options / Futures",
+        "lot_size": 120
+    },
+
+    # --- NON-F&O REFERENCE INDICES (Lot Size Removed) ---
     "^CNXIT": {
         "symbol": "^CNXIT",
         "clean_symbol": "NIFTY IT",
@@ -56,8 +84,7 @@ INSTRUMENTS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "sectoral",
         "weighting_method": "market-cap",
         "is_tradable_spot": False,
-        "derivative_etf": "NIFTY IT Options / Futures / ITBEES ETF",
-        "lot_size": 25
+        "derivative_etf": "NIFTY IT ETF / ITBEES ETF"
     },
     "^GSPC": {
         "symbol": "^GSPC",
@@ -69,8 +96,7 @@ INSTRUMENTS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "broad",
         "weighting_method": "market-cap",
         "is_tradable_spot": False,
-        "derivative_etf": "S&P 500 E-mini Futures / SPY ETF / VOO",
-        "lot_size": 50
+        "derivative_etf": "S&P 500 ETF / VOO"
     },
     "^DJI": {
         "symbol": "^DJI",
@@ -82,8 +108,7 @@ INSTRUMENTS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "broad",
         "weighting_method": "price-weighted",
         "is_tradable_spot": False,
-        "derivative_etf": "Dow Futures / DIA ETF",
-        "lot_size": 10
+        "derivative_etf": "Dow DIA ETF"
     },
     "^NDX": {
         "symbol": "^NDX",
@@ -95,10 +120,41 @@ INSTRUMENTS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "broad",
         "weighting_method": "market-cap",
         "is_tradable_spot": False,
-        "derivative_etf": "Nasdaq 100 E-mini Futures / QQQ ETF / MON100 ETF",
-        "lot_size": 20
+        "derivative_etf": "QQQ ETF / MON100 ETF"
     }
 }
+
+def get_lot_size(symbol: str) -> int:
+    """
+    Single source of truth for official derivative contract lot sizes.
+    Raises ValueError for unknown instruments or non-F&O contracts.
+    """
+    if not symbol:
+        raise ValueError("Symbol cannot be empty.")
+
+    s = symbol.upper().replace("^", "").replace(".NS", "").replace(".BO", "").replace(" ", "").replace("_", "")
+    
+    # Direct alias resolution
+    if "BANK" in s:
+        return 30
+    if "FIN" in s:
+        return 60
+    if "MID" in s:
+        return 120
+    if "SENSEX" in s or "BSESN" in s:
+        return 20
+    if "NIFTY" in s or "NSEI" in s:
+        # Guarantee non-derivative NIFTY IT doesn't match
+        if "IT" in s:
+            raise ValueError(f"Instrument '{symbol}' is a non-F&O sectoral index and does not have a contract lot size.")
+        return 65
+
+    # Check registered metadata
+    meta = get_instrument_metadata(symbol)
+    if meta and "lot_size" in meta and meta["lot_size"] is not None:
+        return int(meta["lot_size"])
+
+    raise ValueError(f"Unknown F&O derivative or no lot size configured for symbol: '{symbol}'")
 
 def get_instrument_metadata(symbol: str) -> Dict[str, Any]:
     """Retrieves metadata for a symbol or returns default stock fallback."""

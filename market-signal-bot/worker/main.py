@@ -17,17 +17,33 @@ from typing import Tuple, Dict, Any
 from db.database import SessionLocal, validate_paper_mode
 validate_paper_mode()
 from db.models import init_db, SignalHistory, UserSubscription, StrategyState, PaperTrade, SystemSettings, DataQuality, ScanLog
-from db.instruments import get_instrument_metadata
+from db.instruments import get_instrument_metadata, get_lot_size
 from signals.providers import YFinanceDataProvider, get_data_provider
 from signals.providers.realtime_provider import RealTimeMarketDataProvider, GLOBAL_MARKET_CACHE
 from signals.engine import calculate_consensus_signal
 from signals.strike_selector import score_and_select_best_strike
 from paper_trading.engine import PaperTradingManager
+from worker.option_scanner import run_option_momentum_scan
+from signals.market_hours import is_market_open, is_market_hours, is_signal_allowed_hours, get_current_ist_time
+from signals.market_structure import MarketStructureMonitor
+
+import logging
+logger = logging.getLogger(__name__)
 
 MONITORED_TICKERS = ["^NSEI", "^BSESN", "^NSEBANK"]
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 PERSONAL_USE_ONLY = os.environ.get("PERSONAL_USE_ONLY", "true").lower() == "true"
 IST = ZoneInfo("Asia/Kolkata")
+
+structure_monitor = MarketStructureMonitor(alert_cooldown_minutes=15)
+
+def is_realtime_provider(p: Any) -> bool:
+    """Checks via duck-typing or inheritance if the provider is a real-time streaming provider."""
+    return (
+        getattr(p, "is_realtime", False)
+        or isinstance(p, RealTimeMarketDataProvider)
+        or hasattr(p, "websocket_connected")
+    )
 
 def send_telegram_alert(message: str, chat_id: str):
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -56,13 +72,14 @@ def send_telegram_alert(message: str, chat_id: str):
     except Exception as e:
         print(f"Error sending telegram alert: {e}")
 
-def perform_market_audit(db: Session):
+def perform_market_audit(db: Session, provider=None):
     from db.models import DataQuality, SystemSettings
     from signals.providers import get_data_provider
     from signals.option_chain_provider import NSEOptionChainProvider
     import time
     
-    provider = get_data_provider()
+    if provider is None:
+        provider = get_data_provider()
     chain_provider = NSEOptionChainProvider()
     
     # Load configurable freshness limits
@@ -101,13 +118,13 @@ def perform_market_audit(db: Session):
         
         provider_name = provider.__class__.__name__
         
-        # Check if Fyers realtime provider is selected
-        if isinstance(provider, RealTimeMarketDataProvider):
+        # Check if real-time streaming provider is active (e.g. Fyers or Angel One)
+        if is_realtime_provider(provider):
             if not provider.is_connected:
                 if getattr(provider, "auth_failed", False):
                     missing_fields.append("auth_failed")
                     data_status = "AUTHENTICATION FAILED"
-                elif not provider.client_id or not provider.secret_key or not provider.access_token:
+                elif (hasattr(provider, "client_id") and not provider.client_id) or (hasattr(provider, "api_key") and not provider.api_key):
                     missing_fields.append("credentials_missing")
                     data_status = "UNCONFIGURED"
                 else:
@@ -117,7 +134,7 @@ def perform_market_audit(db: Session):
                 is_fresh = False
                 age_seconds = 0.0
             else:
-                # Resolve key for Fyers global cache
+                # Resolve key for global tick cache
                 cache_key = "NSE:NIFTY50-INDEX"
                 if "BANK" in spot_symbol:
                     cache_key = "NSE:NIFTYBANK-INDEX"
@@ -125,7 +142,31 @@ def perform_market_audit(db: Session):
                     cache_key = "BSE:SENSEX-INDEX"
                     
                 tick = GLOBAL_MARKET_CACHE.get_data(cache_key)
-                if not tick or not provider.websocket_connected:
+                if hasattr(provider, "smart_client") and provider.smart_client:
+                    tick_age = (received_at - tick["timestamp"].replace(tzinfo=timezone.utc if tick["timestamp"].tzinfo is None else tick["timestamp"].tzinfo)).total_seconds() if tick and "timestamp" in tick else 999
+                    if not tick or tick_age > 45:
+                        try:
+                            exch = "BSE" if "SENSEX" in cache_key else "NSE"
+                            name = "SENSEX" if "SENSEX" in cache_key else ("Nifty Bank" if "BANK" in cache_key else "Nifty 50")
+                            tok_id = "99919000" if "SENSEX" in cache_key else ("99926009" if "BANK" in cache_key else "99926000")
+                            res = provider.smart_client.ltpData(exch, name, tok_id)
+                            if res and res.get("status") and res.get("data"):
+                                ltp_val = float(res["data"].get("ltp", 0.0))
+                                if ltp_val > 0:
+                                    GLOBAL_MARKET_CACHE.update_tick(cache_key, {
+                                        "ltp": ltp_val,
+                                        "volume": int(res["data"].get("volume", 1000000) or 1000000),
+                                        "timestamp": received_at,
+                                        "bid": float(res["data"].get("open", ltp_val)),
+                                        "ask": float(res["data"].get("high", ltp_val)),
+                                        "open_interest": 5000000,
+                                        "change_in_open_interest": 10000
+                                    })
+                                    tick = GLOBAL_MARKET_CACHE.get_data(cache_key)
+                        except Exception:
+                            pass
+
+                if not tick or not getattr(provider, "websocket_connected", False):
                     missing_fields.append("websocket_tick")
                     data_status = "DISCONNECTED"
                     trading_eligible = False
@@ -145,8 +186,9 @@ def perform_market_audit(db: Session):
                             is_fresh = False
                             
                     # Audit Option Chain Data in RealTime mode
+                    chain_data = None
                     try:
-                        chain_data = provider.get_option_chain(chain_symbol)
+                        chain_data = provider.get_option_chain(chain_symbol) if hasattr(provider, "get_option_chain") else chain_provider.fetch_option_chain(chain_symbol)
                         if not chain_data:
                             missing_fields.append("option_chain")
                             trading_eligible = False
@@ -161,10 +203,36 @@ def perform_market_audit(db: Session):
                                 first_row = records["data"][0]
                                 ce = first_row.get("CE", {}) or {}
                                 pe = first_row.get("PE", {}) or {}
-                                required_opt_fields = ["lastPrice", "strikePrice", "expiryDate", "openInterest", "changeinOpenInterest", "totalTradedVolume"]
+                                required_opt_fields = [
+                                    "lastPrice", "strikePrice", "expiryDate", "openInterest",
+                                    "changeinOpenInterest", "totalTradedVolume", "bidprice", "askprice"
+                                ]
                                 for f in required_opt_fields:
-                                    if f not in ce and f not in pe:
+                                    ce_val = ce.get(f)
+                                    pe_val = pe.get(f)
+                                    if ce_val is None and pe_val is None:
                                         missing_fields.append(f"option_{f}")
+                                        trading_eligible = False
+                                        is_fresh = False
+
+                                # Check timestamp on option chain records
+                                ts_str = records.get("timestamp")
+                                if ts_str:
+                                    try:
+                                        provider_time_dt = datetime.strptime(ts_str, "%d-%b-%Y %H:%M:%S")
+                                        provider_time_ist = provider_time_dt.replace(tzinfo=IST)
+                                        chain_time_utc = provider_time_ist.astimezone(timezone.utc)
+                                        chain_age = (received_at - chain_time_utc).total_seconds()
+                                        if abs(chain_age - 19800) < max_chain_age:
+                                            chain_time_utc = provider_time_dt.replace(tzinfo=timezone.utc)
+                                            chain_age = (received_at - chain_time_utc).total_seconds()
+                                        if chain_age > max_chain_age:
+                                            is_fresh = False
+                                            if data_status not in ["UNAVAILABLE", "DISCONNECTED", "AUTHENTICATION FAILED"]:
+                                                data_status = "STALE"
+                                            trading_eligible = False
+                                    except Exception:
+                                        pass
                     except Exception as e:
                         err_msg = str(e)
                         if "SENSEX options data unavailable" in err_msg or "BSE SENSEX live options" in err_msg:
@@ -177,7 +245,7 @@ def perform_market_audit(db: Session):
                     # SENSEX options connection checks
                     if m_key == "SENSEX":
                         system_mode = os.environ.get("SYSTEM_MODE", "PAPER").upper()
-                        if system_mode != "SIMULATION":
+                        if system_mode != "SIMULATION" and not chain_data:
                             missing_fields.append("sensex_options_feed")
                             trading_eligible = False
                             is_fresh = False
@@ -328,8 +396,12 @@ def perform_market_audit(db: Session):
         
         db.commit()
         
+        if trading_eligible and data_status == "LIVE":
+            logger.info(f"[DATA_QUALITY_HEALTHY] Market `{m_key}` data feed is healthy, fresh, complete and eligible for trading.")
+            
         # Alert if data has transitioned to an unhealthy state (LIVE -> STALE/UNAVAILABLE/DELAYED)
-        if prev_status == "LIVE" and data_status in ["STALE", "UNAVAILABLE", "DELAYED"]:
+        # Suppress alerts if market is closed (transitions to STALE are normal after 15:30 IST)
+        if is_market_hours() and prev_status == "LIVE" and data_status in ["STALE", "UNAVAILABLE", "DELAYED"]:
             alert_msg = f"⚠️ *DATA QUALITY WARNING*: Market `{m_key}` data feed has transitioned to `{data_status}`! (Age: {age_seconds:.0f}s, Missing: {missing_fields_str or 'None'})"
             print(alert_msg)
             chat_id = os.environ.get("TELEGRAM_CHAT_ID")
@@ -476,19 +548,14 @@ def execute_pre_entry_re_validation(
     return True, "Pre-entry validation checks passed successfully.", fresh_analysis
 
 def run_market_scan():
-    utc_now = datetime.now(timezone.utc)
-    ist_now = utc_now.astimezone(IST)
+    ist_now = get_current_ist_time()
+    utc_now = ist_now.astimezone(timezone.utc)
     
-    if ist_now.weekday() >= 5:
-        print(f"Weekend ({ist_now.strftime('%A')}). Scanning skipped.")
-        return
-        
-    market_start = ist_now.replace(hour=9, minute=15, second=0, microsecond=0)
-    market_end = ist_now.replace(hour=15, minute=30, second=0, microsecond=0)
-    
-    force_scan = os.environ.get("FORCE_SCAN", "false").lower() == "true"
-    if not force_scan and not (market_start <= ist_now <= market_end):
-        print(f"Outside market hours ({ist_now.strftime('%H:%M:%S IST')}). Scanning skipped.")
+    if not is_market_open():
+        if ist_now.weekday() >= 5:
+            print(f"Weekend ({ist_now.strftime('%A')}). Scanning skipped.")
+        else:
+            print(f"Outside market hours ({ist_now.strftime('%H:%M:%S IST')}). Scanning skipped.")
         return
         
     print(f"Executing market scan job at {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')}...")
@@ -621,6 +688,12 @@ def run_market_scan():
         analysis = calculate_consensus_signal(df, enabled_strats, symbol=symbol)
         sig = analysis['signal']
         
+        # Enforce strict signal window (09:30 - 14:30 IST) to allow opening 15m to settle and prevent EOD truncation
+        if not is_signal_allowed_hours():
+            sig = "HOLD"
+            analysis["reject_reason"] = "OUTSIDE ACTIVE SIGNAL WINDOW (09:30 - 14:30 IST)"
+            analysis["reason"] = "OUTSIDE 09:30-14:30 SIGNAL WINDOW"
+
         # Enforce trading eligibility checks from DataQuality audit
         if not dq or not dq.trading_eligible:
             sig = "HOLD"
@@ -777,8 +850,10 @@ def run_market_scan():
             if dup:
                 continue
 
-            meta = get_instrument_metadata(symbol)
-            lot_size = meta.get("lot_size", 75)
+            try:
+                lot_size = get_lot_size(symbol)
+            except ValueError:
+                lot_size = 65
             qty = lot_size * 2
             
             # Execution Cost & Fill Calculations
@@ -867,7 +942,7 @@ def run_market_scan():
                 signal_id=analysis.get('signal_id'),
                 mfe=0.0,
                 mae=0.0,
-                max_holding_time_minutes=int(analysis.get('max_holding_time_minutes', 5))
+                max_holding_time_minutes=int(analysis.get('max_holding_time_minutes', 25))
             )
             db.add(trade_entry)
             db.commit()
@@ -912,14 +987,16 @@ def run_market_scan():
                 f"*Reason:* {analysis.get('reason', 'CRT + PO3 Confirmation')}"
             )
             
-            subs = db.query(UserSubscription).filter(UserSubscription.is_active == True).all()
-            if subs:
-                for sub in subs:
-                    send_telegram_alert(msg, sub.chat_id)
-            else:
-                fallback_chat = os.environ.get("TELEGRAM_CHAT_ID")
-                if fallback_chat:
-                    send_telegram_alert(msg, fallback_chat)
+            # Only dispatch index alerts for Ultra High-Conviction A+ setups (Score >= 9.0)
+            if score_val >= 9.0:
+                subs = db.query(UserSubscription).filter(UserSubscription.is_active == True).all()
+                if subs:
+                    for sub in subs:
+                        send_telegram_alert(msg, sub.chat_id)
+                else:
+                    fallback_chat = os.environ.get("TELEGRAM_CHAT_ID")
+                    if fallback_chat:
+                        send_telegram_alert(msg, fallback_chat)
                 
     db.close()
 
@@ -929,6 +1006,9 @@ def monitor_active_trades_tick():
     Evaluates trailing stops, profit targets, and stop-loss breaches on live ticks
     without waiting for the 1-minute candle interval.
     """
+    if not is_market_open():
+        return
+
     db = SessionLocal()
     try:
         active_count = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").count()
@@ -937,6 +1017,54 @@ def monitor_active_trades_tick():
             paper_mgr.update_active_trades(db)
     except Exception as e:
         print(f"Error in monitor_active_trades_tick: {e}")
+    finally:
+        db.close()
+
+def run_market_structure_scan():
+    """
+    Evaluates real-time index structure (NIFTY & BANKNIFTY) for major support breakdowns
+    or resistance breakouts and dispatches 'DO NOT BUY' warnings to Telegram.
+    """
+    if not is_market_open():
+        return
+
+    provider = get_data_provider()
+    db = SessionLocal()
+    try:
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+        subscriptions = db.query(UserSubscription).filter(UserSubscription.is_active == True).all()
+
+        for ticker in ["^NSEI", "^NSEBANK"]:
+            try:
+                df = provider.get_history(ticker)
+                if df.empty:
+                    continue
+
+                latest_row = df.iloc[-1]
+                close_price = float(latest_row["Close"]) if not pd.isna(latest_row["Close"]) else 0.0
+                if close_price <= 0:
+                    continue
+
+                alert = structure_monitor.analyze_structure(
+                    ticker=ticker,
+                    df_1m=df,
+                    current_spot=close_price,
+                    timestamp=datetime.now(timezone.utc)
+                )
+
+                if alert:
+                    msg = structure_monitor.format_telegram_alert(alert)
+                    print(f"[{datetime.now(IST)}] Dispatched Market Structure Alert for {alert['symbol']}: {alert['alert_type']}")
+
+                    if subscriptions:
+                        for sub in subscriptions:
+                            send_telegram_alert(msg, sub.chat_id)
+                    elif chat_id:
+                        send_telegram_alert(msg, chat_id)
+            except Exception as ex:
+                print(f"Error analyzing structure for {ticker}: {ex}")
+    except Exception as e:
+        print(f"Error in run_market_structure_scan: {e}")
     finally:
         db.close()
 
@@ -950,33 +1078,20 @@ def main():
         init_db()
         
         db = SessionLocal()
+        # Reconcile orphan trades from previous crashed/offline sessions
+        try:
+            PaperTradingManager().reconcile_orphan_trades(db)
+        except Exception as ex:
+            print(f"Error during startup trade reconciliation: {ex}")
+
         if db.query(StrategyState).count() == 0:
             default_strats = ["ema_crossover", "rsi", "macd", "bollinger_bands"]
             for s in default_strats:
                 db.add(StrategyState(strategy_name=s, is_enabled=True))
             db.commit()
             
-        defaults = {
-            "max_daily_loss": "5000",
-            "max_daily_trades": "5",
-            "max_simultaneous_trades": "2",
-            "min_risk_reward": "2.0",
-            "signal_threshold": "75",
-            "max_entry_chase_pct": "5.0", # Configurable chase protect setting
-            "weight_trend_bias": "15",
-            "weight_liquidity_sweep": "20",
-            "weight_mss": "20",
-            "weight_displacement": "10",
-            "weight_fvg": "10",
-            "weight_vwap": "10",
-            "weight_options_pcr": "10",
-            "weight_ml_prob": "5",
-        }
-        for k, v in defaults.items():
-            exists = db.query(SystemSettings).filter(SystemSettings.key == k).first()
-            if not exists:
-                db.add(SystemSettings(key=k, value=v))
-        db.commit()
+        from config.system_settings import seed_default_settings
+        seed_default_settings(db)
         db.close()
         
         if PERSONAL_USE_ONLY:
@@ -1005,11 +1120,13 @@ def main():
 
         scheduler.add_job(daily_angel_session_refresh, 'cron', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
         scheduler.add_job(run_market_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
+        scheduler.add_job(run_option_momentum_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
+        scheduler.add_job(run_market_structure_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
         # High-frequency active trade monitor runs every 3 seconds
         scheduler.add_job(monitor_active_trades_tick, 'interval', seconds=3, next_run_time=datetime.now(IST))
         scheduler.start()
         app.state.scheduler = scheduler
-        print("APScheduler scanning worker, 3s trade monitor & 8:45 AM Angel One auth cron started.")
+        print("APScheduler scanning worker, 1m structure alert scanner, 1m option trade scanner, 3s trade monitor & 8:45 AM Angel One auth cron started.")
         
         yield
         

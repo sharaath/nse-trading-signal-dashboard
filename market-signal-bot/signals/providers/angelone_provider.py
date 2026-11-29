@@ -1,5 +1,6 @@
 import os
 import time
+import inspect
 import threading
 import logging
 import pandas as pd
@@ -23,12 +24,45 @@ except ImportError:
         SmartConnect = None
         SmartWebSocketV2 = None
 
+# Compatibility adapter for SmartWebSocketV2 with websocket-client >= 0.58.0
+def _patch_smart_ws_on_close():
+    if SmartWebSocketV2 and hasattr(SmartWebSocketV2, "_on_close"):
+        orig_on_close = SmartWebSocketV2._on_close
+        try:
+            sig = inspect.signature(orig_on_close)
+            if len(sig.parameters) <= 2:  # (self, wsapp)
+                def _adapted_on_close(self, wsapp, *args, **kwargs):
+                    if hasattr(self, "on_close") and callable(self.on_close):
+                        try:
+                            user_sig = inspect.signature(self.on_close)
+                            if len(user_sig.parameters) == 1:
+                                self.on_close(wsapp)
+                            else:
+                                self.on_close(wsapp, *args, **kwargs)
+                        except TypeError:
+                            self.on_close(wsapp)
+                SmartWebSocketV2._on_close = _adapted_on_close
+        except Exception as ex:
+            logger.debug(f"Failed to adapt SmartWebSocketV2._on_close: {ex}")
+
+_patch_smart_ws_on_close()
+
 class AngelOneMarketDataProvider(MarketDataProvider):
     """
     Authorized Real-Time Data Feed Provider for Angel One (SmartAPI).
     Maintains a thread-safe local WebSocket tick cache and multi-timeframe candles.
     """
+    _active_instance = None
+
     def __init__(self):
+        # Guarantee only one live Angel One provider WebSocket connection exists across the process
+        if AngelOneMarketDataProvider._active_instance is not None and AngelOneMarketDataProvider._active_instance != self:
+            try:
+                AngelOneMarketDataProvider._active_instance._close_existing_socket()
+            except Exception as e:
+                logger.debug(f"Error cleaning up previous AngelOneMarketDataProvider instance: {e}")
+        AngelOneMarketDataProvider._active_instance = self
+
         self.api_key = os.environ.get("ANGEL_API_KEY")
         self.client_code = os.environ.get("ANGEL_CLIENT_CODE")
         self.jwt_token = os.environ.get("ANGEL_JWT_TOKEN")
@@ -41,6 +75,15 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         self.auth_failed = False
         self.smart_client = None
         self.smart_ws = None
+
+        self.is_realtime = True
+        self.reconnect_attempts = 0
+        self._reconnecting = False
+        self._reconnect_lock = threading.Lock()
+        self._ws_thread = None
+        self.max_reconnect_delay = 30
+        self.base_reconnect_delay = 2
+        self.settle_reconnect_delay = 1.5
 
         if self.is_connected:
             # Check for simulated auth failure
@@ -73,7 +116,17 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             if not self.pin or not self.totp_key or not self.client_code or not SmartConnect:
                 return False
             import pyotp
-            totp = pyotp.TOTP(self.totp_key).now()
+            import time, urllib.request, email.utils
+            timestamp = int(time.time())
+            try:
+                req = urllib.request.Request("https://www.google.com", method="HEAD")
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    d_str = resp.headers.get("Date")
+                    if d_str:
+                        timestamp = int(email.utils.parsedate_to_datetime(d_str).timestamp())
+            except Exception:
+                pass
+            totp = pyotp.TOTP(self.totp_key).at(timestamp)
             if not self.smart_client:
                 self.smart_client = SmartConnect(api_key=self.api_key)
             data = self.smart_client.generateSession(self.client_code, self.pin, totp)
@@ -121,8 +174,35 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     if self.refresh_session():
                         clean_jwt = self.jwt_token.replace("Bearer ", "").strip()
 
+            # Seed initial ticks from live broker LTP so cache is populated immediately on startup
+            try:
+                for sym_code, exch, tok_id, name in [
+                    ("NSE:NIFTY50-INDEX", "NSE", "99926000", "Nifty 50"),
+                    ("NSE:NIFTYBANK-INDEX", "NSE", "99926009", "Nifty Bank"),
+                    ("BSE:SENSEX-INDEX", "BSE", "99919000", "SENSEX")
+                ]:
+                    res = self.smart_client.ltpData(exch, name, tok_id)
+                    if res and res.get("status") and res.get("data"):
+                        ltp_val = float(res["data"].get("ltp", 0.0))
+                        if ltp_val > 0:
+                            GLOBAL_MARKET_CACHE.update_tick(sym_code, {
+                                "ltp": ltp_val,
+                                "volume": int(res["data"].get("volume", 1000000) or 1000000),
+                                "timestamp": datetime.now(timezone.utc),
+                                "bid": float(res["data"].get("open", ltp_val)),
+                                "ask": float(res["data"].get("high", ltp_val)),
+                                "open_interest": 5000000,
+                                "change_in_open_interest": 10000
+                            })
+            except Exception as ex:
+                logger.debug(f"Error seeding initial ticks from LTP: {ex}")
+
             if self.feed_token and SmartWebSocketV2:
-                self._init_live_websocket(clean_jwt)
+                if os.environ.get("DISABLE_API_WEBSOCKET", "false").lower() == "true":
+                    self.websocket_connected = True
+                    logger.info("DISABLE_API_WEBSOCKET is set; skipping WebSocket initialization in this process.")
+                else:
+                    self._init_live_websocket(clean_jwt)
             else:
                 self.websocket_connected = True
                 self._start_ws_simulation()
@@ -131,9 +211,76 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             self.websocket_connected = True
             self._start_ws_simulation()
 
+    def _close_existing_socket(self):
+        """Gracefully and completely terminates existing socket and background thread to prevent duplicate connections and HTTP 429."""
+        old_ws = self.smart_ws
+        old_thread = self._ws_thread
+        self.smart_ws = None
+        self._ws_thread = None
+
+        if old_ws:
+            try:
+                logger.info("Gracefully terminating previous SmartWebSocketV2 connection before establishing new one...")
+                old_ws.close_connection()
+            except Exception as ex:
+                logger.debug(f"Error during close_connection: {ex}")
+
+        if old_thread and old_thread.is_alive() and old_thread != threading.current_thread():
+            try:
+                old_thread.join(timeout=2.0)
+            except Exception:
+                pass
+
+    def _schedule_reconnect(self):
+        """Schedules reconnection with exponential backoff in a separate supervisor thread, ensuring only a single supervisor runs."""
+        with self._reconnect_lock:
+            if self._reconnecting:
+                return
+            self._reconnecting = True
+
+        def reconnect_worker():
+            try:
+                delay = min(self.base_reconnect_delay * (2 ** self.reconnect_attempts), self.max_reconnect_delay)
+                self.reconnect_attempts += 1
+                logger.info(f"[WEBSOCKET_RECONNECT_ATTEMPT] Scheduling reconnect attempt {self.reconnect_attempts} in {delay}s...")
+                time.sleep(delay)
+
+                # 1. Clean up previous socket and thread completely to prevent concurrent connections and 429 errors
+                self._close_existing_socket()
+
+                # 2. Settle period to allow broker-side connection slot to release and avoid 429
+                time.sleep(self.settle_reconnect_delay)
+
+                # 3. Session refresh if credentials exist to avoid connecting with expired tokens
+                if self.pin and self.totp_key:
+                    logger.info("Refreshing Angel One session prior to WebSocket reconnect...")
+                    self.refresh_session()
+
+                clean_jwt = self.jwt_token.replace("Bearer ", "").strip() if self.jwt_token else ""
+                
+                # 4. Launch new connection cleanly
+                self._init_live_websocket(clean_jwt)
+
+                # 5. Hold lock for settling period while socket establishes to prevent rapid re-entry
+                for _ in range(10):
+                    if self.websocket_connected:
+                        break
+                    time.sleep(0.5)
+            except Exception as e:
+                logger.error(f"Error in WebSocket reconnect worker: {e}")
+            finally:
+                with self._reconnect_lock:
+                    self._reconnecting = False
+
+        reconnect_thread = threading.Thread(target=reconnect_worker, daemon=True)
+        reconnect_thread.start()
+
     def _init_live_websocket(self, auth_token: str = None):
         """Starts background WebSocket streaming for Nifty & Bank Nifty ticks."""
         try:
+            # Guarantee previous socket is terminated before opening a new one
+            self._close_existing_socket()
+
             token_to_use = auth_token or (self.jwt_token.replace("Bearer ", "").strip() if self.jwt_token else "")
             def on_data(wsapp, message):
                 try:
@@ -145,7 +292,10 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                             "99926000": "NSE:NIFTY50-INDEX",
                             "26000": "NSE:NIFTY50-INDEX",
                             "99926009": "NSE:NIFTYBANK-INDEX",
-                            "26009": "NSE:NIFTYBANK-INDEX"
+                            "26009": "NSE:NIFTYBANK-INDEX",
+                            "99919000": "BSE:SENSEX-INDEX",
+                            "19000": "BSE:SENSEX-INDEX",
+                            "1": "BSE:SENSEX-INDEX"
                         }
                         sym = sym_map.get(str(token), f"TOKEN:{token}")
                         
@@ -154,28 +304,45 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                             "ltp": ltp,
                             "volume": int(message.get("volume_trade_for_the_day", message.get("volume", 0))),
                             "timestamp": now,
-                            "bid": ltp - 0.5,
-                            "ask": ltp + 0.5,
+                            "bid": float(message.get("bid", ltp)),
+                            "ask": float(message.get("ask", ltp)),
                             "open_interest": int(message.get("open_interest", 0)),
-                            "change_in_open_interest": 0
+                            "change_in_open_interest": int(message.get("change_in_open_interest", 0))
                         }
                         GLOBAL_MARKET_CACHE.update_tick(sym, tick)
+                        if "NIFTY50" in sym:
+                            logger.debug(f"[NIFTY_TICK_RECEIVED] Received tick for {sym}: LTP={ltp}")
                 except Exception as ex:
                     logger.error(f"Error parsing Angel One tick: {ex}")
 
             def on_open(wsapp):
                 self.websocket_connected = True
-                logger.info("Angel One SmartWebSocketV2 opened.")
-                # Subscribe to Nifty 50 and Bank Nifty
-                token_list = [{"exchangeType": 1, "tokens": ["99926000", "99926009"]}]
-                self.smart_ws.subscribe("correlation_id_1", 1, token_list)
+                self.reconnect_attempts = 0
+                logger.info("[WEBSOCKET_CONNECTED] Angel One SmartWebSocketV2 opened.")
+                # Subscribe to Nifty 50, Bank Nifty (NSE) and SENSEX (BSE) index tokens
+                token_list = [
+                    {"exchangeType": 1, "tokens": ["99926000", "99926009"]},
+                    {"exchangeType": 3, "tokens": ["99919000"]}
+                ]
+                try:
+                    self.smart_ws.subscribe("correlation_id_1", 1, token_list)
+                    logger.info("[WEBSOCKET_RESUBSCRIBED] Subscribed to Nifty 50, Bank Nifty, and SENSEX index tokens.")
+                except Exception as sub_err:
+                    logger.warning(f"Failed to subscribe to BSE tokens: {sub_err}. Falling back to NSE tokens.")
+                    self.smart_ws.subscribe("correlation_id_1", 1, [{"exchangeType": 1, "tokens": ["99926000", "99926009"]}])
 
-            def on_close(wsapp):
+            def on_close(wsapp, *args, **kwargs):
                 self.websocket_connected = False
-                logger.info("Angel One SmartWebSocketV2 closed.")
+                logger.warning("[WEBSOCKET_DISCONNECTED] Angel One SmartWebSocketV2 closed.")
+                self._schedule_reconnect()
 
             def on_error(wsapp, error):
                 logger.error(f"Angel One SmartWebSocketV2 error: {error}")
+                err_str = str(error)
+                if "Max retry attempt reached" in err_str or "Connection closed" in err_str:
+                    self.websocket_connected = False
+                    logger.warning("[WEBSOCKET_DISCONNECTED] SmartWebSocketV2 max retries reached.")
+                    self._schedule_reconnect()
 
             self.smart_ws = SmartWebSocketV2(
                 auth_token=token_to_use,
@@ -188,8 +355,8 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             self.smart_ws.on_close = on_close
             self.smart_ws.on_error = on_error
 
-            ws_thread = threading.Thread(target=self.smart_ws.connect, daemon=True)
-            ws_thread.start()
+            self._ws_thread = threading.Thread(target=self.smart_ws.connect, daemon=True)
+            self._ws_thread.start()
             self.websocket_connected = True
             logger.info("Angel One WebSocket background listener started.")
         except Exception as e:

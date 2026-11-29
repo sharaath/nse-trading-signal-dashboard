@@ -62,10 +62,11 @@ def detect_swings(df: pd.DataFrame, window: int = 3, up_to_index: Optional[int] 
 def detect_liquidity_levels(
     df: pd.DataFrame,
     daily_df: Optional[pd.DataFrame] = None,
-    window: int = 3
+    window: int = 3,
+    up_to_index: Optional[int] = None
 ) -> Dict[str, List[float]]:
     """
-    Calculates key liquidity pool levels:
+    Calculates key liquidity pool levels with strict Point-in-Time integrity:
     - PDH (Previous Day High), PDL (Previous Day Low)
     - PWH (Previous Week High), PWL (Previous Week Low)
     - Significant Swing Highs / Swing Lows from the intraday chart
@@ -93,8 +94,9 @@ def detect_liquidity_levels(
             levels["pwh"].append(float(last_5_days["High"].max()))
             levels["pwl"].append(float(last_5_days["Low"].min()))
             
-    # 2. Extract swings from the intraday dataframe
-    sh, sl = detect_swings(df, window=window)
+    # 2. Extract swings strictly point-in-time up to up_to_index / current bar
+    eval_idx = up_to_index if up_to_index is not None else len(df) - 1
+    sh, sl = detect_swings(df, window=window, up_to_index=eval_idx)
     levels["swings_high"] = [s["price"] for s in sh[-10:]] # last 10 highs
     levels["swings_low"] = [s["price"] for s in sl[-10:]]  # last 10 lows
     
@@ -232,10 +234,10 @@ def detect_mss_choch(
                     
     return mss_detected, mss_index, trigger_price
 
-def detect_fvgs(df: pd.DataFrame, limit: int = 5) -> List[Dict[str, Any]]:
+def detect_fvgs(df: pd.DataFrame, limit: int = 5, up_to_index: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Finds Fair Value Gaps (FVG) in the latest 'limit' completed candles.
-    Returns list of unmitigated and mitigated FVGs.
+    Returns list of unmitigated and mitigated FVGs with point-in-time boundary.
     """
     fvgs = []
     if len(df) < 3:
@@ -246,19 +248,24 @@ def detect_fvgs(df: pd.DataFrame, limit: int = 5) -> List[Dict[str, Any]]:
     closes = df["Close"].values
     times = df.index
     
-    # Scan recent candles
-    start_idx = max(2, len(df) - 30)
-    for i in range(start_idx, len(df) - 1):
+    # Point-in-time boundary: evaluate strictly up to up_to_index
+    eval_limit = up_to_index if up_to_index is not None else len(df)
+    if eval_limit < 3:
+        return fvgs
+
+    # Scan recent candles prior to eval_limit
+    start_idx = max(2, eval_limit - 30)
+    for i in range(start_idx, eval_limit - 1):
         # Bullish FVG: Candle 1 High < Candle 3 Low
         if highs[i - 2] < lows[i]:
             fvg_top = lows[i]
             fvg_bottom = highs[i - 2]
             fvg_size = fvg_top - fvg_bottom
             
-            # Check if mitigated by any candle after i
+            # Check if mitigated by any candle between i+1 and eval_limit (no future lookahead)
             mitigated = False
             mitigation_index = None
-            for k in range(i + 1, len(df)):
+            for k in range(i + 1, eval_limit):
                 if lows[k] <= fvg_bottom:
                     mitigated = True
                     mitigation_index = k
@@ -283,7 +290,7 @@ def detect_fvgs(df: pd.DataFrame, limit: int = 5) -> List[Dict[str, Any]]:
             
             mitigated = False
             mitigation_index = None
-            for k in range(i + 1, len(df)):
+            for k in range(i + 1, eval_limit):
                 if highs[k] >= fvg_top:
                     mitigated = True
                     mitigation_index = k

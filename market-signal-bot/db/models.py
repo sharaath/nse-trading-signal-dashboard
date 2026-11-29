@@ -88,10 +88,23 @@ class OptionMomentumHistory(Base):
     old_premium = Column(Float)
     new_premium = Column(Float)
     pct_change = Column(Float)
+    day_pct_change = Column(Float, nullable=True)
     oi_change = Column(Integer)
     volume = Column(Integer)
+    interval_volume = Column(Integer, default=0)
     spot_price = Column(Float)
     data_source = Column(String, default="live")
+    timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+class ContractSnapshot(Base):
+    __tablename__ = "contract_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    contract = Column(String, unique=True, index=True)
+    symbol = Column(String, index=True)
+    last_price = Column(Float)
+    cumulative_volume = Column(Integer)
+    open_interest = Column(Integer)
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class PaperTrade(Base):
@@ -104,6 +117,8 @@ class PaperTrade(Base):
     qty = Column(Integer)
     initial_qty = Column(Integer, default=0)
     entry_price = Column(Float)
+    pending_limit_price = Column(Float, nullable=True)
+    plan_type = Column(String, default="PLAN_A")  # PLAN_A, PLAN_B
     current_price = Column(Float)
     stop_loss = Column(Float)
     target_1 = Column(Float)
@@ -155,7 +170,7 @@ class PaperTrade(Base):
     exit_reason = Column(String, nullable=True)  # TP_EXIT, SL_EXIT, TIME_EXIT, EOD_EXIT
     mfe = Column(Float, default=0.0)  # Maximum Favorable Excursion
     mae = Column(Float, default=0.0)  # Maximum Adverse Excursion
-    max_holding_time_minutes = Column(Integer, default=5)
+    max_holding_time_minutes = Column(Integer, default=25)
 
     entry_time = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     exit_time = Column(DateTime(timezone=True), nullable=True)
