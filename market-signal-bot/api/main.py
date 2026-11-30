@@ -1044,8 +1044,11 @@ def health(db: Session = Depends(get_db)):
 
 @app.get("/analytics/performance")
 def get_analytics_performance(db: Session = Depends(get_db)):
-    """Calculates Gross vs Net metrics from Trade Journal logs."""
-    trades = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
+    """Calculates Gross vs Net metrics from Trade Journal logs (excluding flagged phantom fills)."""
+    trades = [
+        t for t in db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
+        if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
+    ]
     total_signals = db.query(SignalHistory).count()
     
     if not trades:
@@ -1120,7 +1123,12 @@ def get_analytics_performance(db: Session = Depends(get_db)):
     net_expectancy = (win_rate_net / 100.0 * avg_net_profit) + ((1.0 - win_rate_net / 100.0) * avg_net_loss)
 
     # Maximum Drawdown (Net)
-    sorted_trades = sorted(trades, key=lambda x: (x.exit_time.replace(tzinfo=timezone.utc) if x.exit_time else datetime.now(timezone.utc)))
+    def _as_utc(dt):
+        if dt is None:
+            return datetime.now(timezone.utc)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    sorted_trades = sorted(trades, key=lambda x: _as_utc(x.exit_time))
     cumulative_net = np.cumsum([t.net_pnl for t in sorted_trades])
     peak = np.maximum.accumulate(cumulative_net)
     drawdown = peak - cumulative_net
@@ -1145,7 +1153,7 @@ def get_analytics_performance(db: Session = Depends(get_db)):
     holding_times = []
     for t in trades:
         if t.exit_time and t.entry_time:
-            holding_times.append((t.exit_time - t.entry_time).total_seconds() / 60.0)
+            holding_times.append((_as_utc(t.exit_time) - _as_utc(t.entry_time)).total_seconds() / 60.0)
     avg_hold = np.mean(holding_times) if holding_times else 0.0
 
     # Segmentations
@@ -1211,8 +1219,11 @@ def get_analytics_performance(db: Session = Depends(get_db)):
 
 @app.get("/analytics/breakdown")
 def get_analytics_breakdown(db: Session = Depends(get_db)):
-    """Provides strategy setup, signal score quality and time-of-day analytics breakdowns."""
-    trades = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
+    """Provides strategy setup, signal score quality and time-of-day analytics breakdowns (excluding flagged phantom fills)."""
+    trades = [
+        t for t in db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
+        if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
+    ]
     if not trades:
         return {"setups": {}, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
 
@@ -1297,7 +1308,8 @@ def get_analytics_breakdown(db: Session = Depends(get_db)):
     for name, sh, sm, eh, em in time_windows:
         matched = []
         for t in trades:
-            ist_entry = t.entry_time.replace(tzinfo=timezone.utc).astimezone(IST)
+            entry_utc = t.entry_time.replace(tzinfo=timezone.utc) if t.entry_time.tzinfo is None else t.entry_time.astimezone(timezone.utc)
+            ist_entry = entry_utc.astimezone(IST)
             entry_min = ist_entry.hour * 60 + ist_entry.minute
             start_min = sh * 60 + sm
             end_min = eh * 60 + em

@@ -207,7 +207,8 @@ class NSEOptionChainProvider:
                             close = float(q.get("close", ltp) or ltp)
                             # Support Angel One percentChange or compute from close
                             pct_chg = float(q.get("percentChange", 0.0)) if q.get("percentChange") is not None else round(((ltp - close) / close * 100.0) if close > 0 else 0.0, 2)
-                            # Support Angel One tradeVolume or totalTradedVolume or volume
+                            # Provider units: Angel One SmartAPI reports cumulative volume (`tradeVolume`) and OI (`opnInterest`) in shares/quantity.
+                            # Direct NSE option chain JSON reports `totalTradedVolume` and `openInterest` in contracts/lots.
                             vol = int(q.get("tradeVolume") or q.get("totalTradedVolume") or q.get("volume") or 0)
                             oi = int(q.get("opnInterest", q.get("openInterest", 0)))
 

@@ -8,7 +8,7 @@ from db.models import PaperTrade, SystemSettings, UserSubscription
 from signals.option_chain_provider import NSEOptionChainProvider
 from worker.option_scanner import send_telegram_alert
 from signals.providers import get_data_provider
-from signals.market_hours import get_current_utc_time
+from signals.market_hours import get_current_utc_time, IST
 from config.system_settings import get_system_setting_int
 
 logger = logging.getLogger(__name__)
@@ -25,21 +25,32 @@ class PaperTradingManager:
 
     def reconcile_orphan_trades(self, db: Session):
         """
-        Startup reconciliation hook: safely closes orphan trades from previous sessions
-        and cleans up expired active positions following a worker restart.
+        Startup reconciliation hook: safely closes orphan trades from previous sessions,
+        cleans up expired active positions following a worker restart, and prunes stale snapshots.
         """
+        from signals.option_momentum import cleanup_stale_contract_snapshots
+        try:
+            cleanup_stale_contract_snapshots(db)
+        except Exception as ex:
+            logger.warning(f"Snapshot cleanup warning during reconciliation: {ex}")
+
         active_trades = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").all()
         if not active_trades:
             return
 
-        today_date = datetime.now(timezone.utc).date()
+        now_utc = get_current_utc_time()
+        today_ist_date = now_utc.astimezone(IST).date()
         for trade in active_trades:
-            trade_entry_date = trade.entry_time.date() if trade.entry_time else today_date
-            # 1. Close trades from previous trading days (EOD auto-squareoff)
-            if trade_entry_date < today_date:
+            if trade.entry_time:
+                entry_utc = trade.entry_time.replace(tzinfo=timezone.utc) if trade.entry_time.tzinfo is None else trade.entry_time.astimezone(timezone.utc)
+                trade_entry_date = entry_utc.astimezone(IST).date()
+            else:
+                trade_entry_date = today_ist_date
+            # 1. Close trades from previous IST trading days (EOD auto-squareoff)
+            if trade_entry_date < today_ist_date:
                 trade.status = "CLOSED"
                 trade.exit_reason = "EOD_SQUAREOFF"
-                trade.exit_time = datetime.now(timezone.utc)
+                trade.exit_time = now_utc
                 trade.exit_price = trade.current_price or trade.entry_price
                 trade.pnl = round((trade.exit_price - trade.entry_price) * trade.qty, 2)
                 logger.warning(f"Reconciled orphan trade {trade.option_contract} (EOD Squareoff).")
@@ -157,7 +168,7 @@ class PaperTradingManager:
                     option_ltp = calculate_black_scholes_price(spot_price, strike_num, 3.0/365.0, 0.07, 0.15, opt_type)
                     exit_bid = option_ltp - 0.5
 
-                now_utc = datetime.now(timezone.utc)
+                now_utc = get_current_utc_time()
                 events = self.process_tick_exit_logic(
                     trade=trade,
                     option_ltp=option_ltp,

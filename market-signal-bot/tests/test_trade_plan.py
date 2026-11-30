@@ -413,3 +413,147 @@ def test_paper_trade_limit_order_pending_and_fill(test_db):
 
     assert trade.status == "ACTIVE"
     assert trade.fill_price == 119.50
+
+# =====================================================================
+# 10. TIME-OF-DAY IST ANALYTICS BUCKETS, PHANTOM FLAG EXCLUSION & SNAPSHOT CLEANUP
+# =====================================================================
+
+def test_analytics_time_of_day_buckets_ist_and_phantom_exclusion(test_db):
+    from api.main import get_analytics_performance, get_analytics_breakdown
+
+    # 07:04:54 UTC = 12:34:54 IST -> must bucket under "12:00-13:00" IST
+    valid_trade = PaperTrade(
+        symbol="^NSEI",
+        direction="BUY_CALL",
+        option_contract="NIFTY 25800 CE",
+        qty=65,
+        initial_qty=65,
+        entry_price=163.95,
+        current_price=185.0,
+        stop_loss=151.45,
+        target_1=181.45,
+        target_2=200.20,
+        target_3=226.45,
+        trailing_stop=151.45,
+        status="CLOSED",
+        gross_pnl=1000.0,
+        net_pnl=950.0,
+        total_transaction_cost=50.0,
+        signal_score=85.0,
+        confidence=80.0,
+        trade_quality_score=85.0,
+        reason="Valid Plan A Market Entry",
+        entry_time=datetime(2026, 11, 30, 7, 4, 54, tzinfo=timezone.utc),
+        exit_time=datetime(2026, 11, 30, 7, 15, 0, tzinfo=timezone.utc),
+    )
+    # Flagged phantom limit fill must be excluded from analytics totals
+    phantom_trade = PaperTrade(
+        symbol="^NSEI",
+        direction="BUY_CALL",
+        option_contract="NIFTY 25750 CE",
+        qty=65,
+        initial_qty=65,
+        entry_price=151.07,
+        current_price=202.50,
+        stop_loss=133.07,
+        target_1=185.12,
+        target_2=205.07,
+        target_3=248.93,
+        trailing_stop=133.07,
+        status="CLOSED",
+        gross_pnl=3969.25,
+        net_pnl=3969.25,
+        total_transaction_cost=0.0,
+        signal_score=85.0,
+        confidence=80.0,
+        trade_quality_score=85.0,
+        reason="Legacy Limit order required",
+        audit_flag="PHANTOM_LIMIT_FILL",
+        entry_time=datetime(2026, 11, 29, 19, 4, 54, tzinfo=timezone.utc),
+        exit_time=datetime(2026, 11, 29, 19, 20, 0, tzinfo=timezone.utc),
+    )
+    test_db.add(valid_trade)
+    test_db.add(phantom_trade)
+    test_db.commit()
+
+    perf = get_analytics_performance(test_db)
+    assert perf["total_trades"] == 1
+    assert perf["net_pnl"] == 950.0
+
+    breakdown = get_analytics_breakdown(test_db)
+    assert "12:00-13:00" in breakdown["time_of_day"]
+    assert breakdown["time_of_day"]["12:00-13:00"]["count"] == 1
+    assert breakdown["time_of_day"]["12:00-13:00"]["net_pnl"] == 950.0
+
+def test_cleanup_stale_contract_snapshots(test_db):
+    from signals.option_momentum import cleanup_stale_contract_snapshots
+
+    now_utc = get_current_utc_time()
+    stale = ContractSnapshot(
+        contract="NIFTY 24000 CE",
+        symbol="NIFTY",
+        last_price=100.0,
+        cumulative_volume=10000,
+        open_interest=50000,
+        timestamp=now_utc - timedelta(hours=30)
+    )
+    fresh = ContractSnapshot(
+        contract="NIFTY 25800 CE",
+        symbol="NIFTY",
+        last_price=163.95,
+        cumulative_volume=25000,
+        open_interest=90000,
+        timestamp=now_utc - timedelta(minutes=5)
+    )
+    test_db.add(stale)
+    test_db.add(fresh)
+    test_db.commit()
+
+    deleted = cleanup_stale_contract_snapshots(test_db, max_age_hours=24)
+    assert deleted == 1
+
+    remaining = test_db.query(ContractSnapshot).all()
+    assert len(remaining) == 1
+    assert remaining[0].contract == "NIFTY 25800 CE"
+
+def test_reconcile_orphan_trades_ist_boundary(test_db):
+    from signals.option_momentum import cleanup_stale_contract_snapshots  # noqa: F401
+
+    now_utc = get_current_utc_time()
+    # Trade entered yesterday in IST must be closed by reconcile_orphan_trades
+    yesterday_trade = PaperTrade(
+        symbol="^NSEI",
+        direction="BUY_CALL",
+        option_contract="NIFTY 25000 CE",
+        qty=65,
+        initial_qty=65,
+        entry_price=100.0,
+        current_price=110.0,
+        stop_loss=85.0,
+        target_1=120.0,
+        target_2=140.0,
+        target_3=160.0,
+        trailing_stop=85.0,
+        status="ACTIVE",
+        entry_time=now_utc - timedelta(days=1)
+    )
+    stale_snap = ContractSnapshot(
+        contract="BANKNIFTY 50000 PE",
+        symbol="BANKNIFTY",
+        last_price=200.0,
+        cumulative_volume=5000,
+        open_interest=10000,
+        timestamp=now_utc - timedelta(hours=48)
+    )
+    test_db.add(yesterday_trade)
+    test_db.add(stale_snap)
+    test_db.commit()
+
+    mgr = PaperTradingManager()
+    mgr.reconcile_orphan_trades(test_db)
+
+    refreshed = test_db.query(PaperTrade).filter(PaperTrade.id == yesterday_trade.id).first()
+    assert refreshed.status == "CLOSED"
+    assert refreshed.exit_reason == "EOD_SQUAREOFF"
+    assert refreshed.exit_time is not None
+    assert test_db.query(ContractSnapshot).count() == 0

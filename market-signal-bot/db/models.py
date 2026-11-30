@@ -94,6 +94,7 @@ class OptionMomentumHistory(Base):
     interval_volume = Column(Integer, default=0)
     spot_price = Column(Float)
     data_source = Column(String, default="live")
+    audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class ContractSnapshot(Base):
@@ -171,6 +172,7 @@ class PaperTrade(Base):
     mfe = Column(Float, default=0.0)  # Maximum Favorable Excursion
     mae = Column(Float, default=0.0)  # Maximum Adverse Excursion
     max_holding_time_minutes = Column(Integer, default=25)
+    audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, PHANTOM_LIMIT_FILL
 
     entry_time = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     exit_time = Column(DateTime(timezone=True), nullable=True)

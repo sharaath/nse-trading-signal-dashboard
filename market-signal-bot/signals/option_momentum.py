@@ -1,6 +1,6 @@
 import math
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
@@ -60,6 +60,29 @@ def get_and_update_contract_snapshot(
         db.add(new_snap)
         db.commit()
         return last_price, 0, 0
+
+def cleanup_stale_contract_snapshots(db: Session, max_age_hours: int = 24) -> int:
+    """
+    Prunes stale ContractSnapshot rows older than max_age_hours (UTC) to keep the table bounded
+    across expired contracts and multi-day sessions. Returns the number of deleted rows.
+    """
+    from db.models import ContractSnapshot
+
+    cutoff = get_current_utc_time() - timedelta(hours=max_age_hours)
+    snapshots = db.query(ContractSnapshot).all()
+    deleted = 0
+    for snap in snapshots:
+        ts = snap.timestamp
+        if ts is None:
+            continue
+        ts_utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        if ts_utc < cutoff:
+            db.delete(snap)
+            deleted += 1
+    if deleted > 0:
+        db.commit()
+        logger.info(f"Cleaned up {deleted} stale ContractSnapshot rows older than {max_age_hours}h.")
+    return deleted
 
 def is_option_spike(
     one_min_pct_change: float,
