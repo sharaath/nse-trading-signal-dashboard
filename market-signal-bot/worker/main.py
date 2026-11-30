@@ -1118,7 +1118,18 @@ def main():
             except Exception as e:
                 print(f"[{datetime.now(IST)}] Daily Angel One SmartAPI session refresh failed: {e}")
 
+        def run_daily_snapshot_cleanup():
+            db_clean = SessionLocal()
+            try:
+                from signals.option_momentum import cleanup_stale_contract_snapshots
+                cleanup_stale_contract_snapshots(db_clean, max_age_hours=24)
+            except Exception as ex:
+                print(f"[{datetime.now(IST)}] Daily contract snapshot cleanup failed: {ex}")
+            finally:
+                db_clean.close()
+
         scheduler.add_job(daily_angel_session_refresh, 'cron', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
+        scheduler.add_job(run_daily_snapshot_cleanup, 'cron', day_of_week='mon-fri', hour=16, minute=0, timezone=IST)
         scheduler.add_job(run_market_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
         scheduler.add_job(run_option_momentum_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
         scheduler.add_job(run_market_structure_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))

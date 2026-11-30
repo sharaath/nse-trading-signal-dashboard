@@ -291,7 +291,9 @@ class NSEOptionChainProvider:
                         "timestamp": now_dt.strftime("%d-%b-%Y %H:%M:%S"),
                         "data": data_list
                     },
-                    "data_source": "live"
+                    "data_source": "live",
+                    "provider": "angelone",
+                    "volume_unit": "quantity"
                 }
             return None
         except Exception as e:
@@ -341,6 +343,8 @@ class NSEOptionChainProvider:
                     data = response.json()
                     if "filtered" in data or "records" in data:
                         data["data_source"] = "live"
+                        data["provider"] = "nse"
+                        data["volume_unit"] = "contracts"
                         return data
                 elif response.status_code in [401, 403, 429]:
                     logger.warning(f"NSE API returned {response.status_code}. Re-initializing session (Attempt {attempt+1}/{retries})...")
@@ -618,6 +622,8 @@ class NSEOptionChainProvider:
 
         return {
             "data_source": "simulated",
+            "provider": "simulated",
+            "volume_unit": "contracts",
             "records": {
                 "underlyingValue": spot_price,
                 "expiryDates": [expiry_str],

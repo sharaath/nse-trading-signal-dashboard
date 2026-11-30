@@ -435,6 +435,7 @@ class OptionMomentumResponse(BaseModel):
     oi_change: int
     volume: int
     interval_volume: Optional[int] = 0
+    volume_unit: Optional[str] = "contracts"
     spot_price: float
     data_source: str = "live"
     timestamp: datetime
@@ -1308,6 +1309,8 @@ def get_analytics_breakdown(db: Session = Depends(get_db)):
     for name, sh, sm, eh, em in time_windows:
         matched = []
         for t in trades:
+            if t.audit_flag and "CLOCK_DRIFT_12H" in t.audit_flag:
+                continue
             entry_utc = t.entry_time.replace(tzinfo=timezone.utc) if t.entry_time.tzinfo is None else t.entry_time.astimezone(timezone.utc)
             ist_entry = entry_utc.astimezone(IST)
             entry_min = ist_entry.hour * 60 + ist_entry.minute

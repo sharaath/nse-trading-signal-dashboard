@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, inspect, text
+from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, Index, inspect, text
 from datetime import datetime, timezone
 from .database import Base, engine
 
@@ -92,6 +92,7 @@ class OptionMomentumHistory(Base):
     oi_change = Column(Integer)
     volume = Column(Integer)
     interval_volume = Column(Integer, default=0)
+    volume_unit = Column(String, default="contracts")
     spot_price = Column(Float)
     data_source = Column(String, default="live")
     audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H
@@ -99,6 +100,9 @@ class OptionMomentumHistory(Base):
 
 class ContractSnapshot(Base):
     __tablename__ = "contract_snapshots"
+    __table_args__ = (
+        Index("ix_contract_snapshots_contract_timestamp", "contract", "timestamp"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     contract = Column(String, unique=True, index=True)
@@ -234,6 +238,9 @@ def init_db():
                             col_type = col.type.compile(engine.dialect)
                             conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col.name} {col_type}"))
             conn.commit()
+        for table in Base.metadata.tables.values():
+            for idx in table.indexes:
+                idx.create(bind=engine, checkfirst=True)
     except Exception as e:
         print(f"Warning during DB auto-migration: {e}")
 

@@ -557,3 +557,196 @@ def test_reconcile_orphan_trades_ist_boundary(test_db):
     assert refreshed.exit_reason == "EOD_SQUAREOFF"
     assert refreshed.exit_time is not None
     assert test_db.query(ContractSnapshot).count() == 0
+
+# =====================================================================
+# 11. PRE-PHASE-2 CHECKS: VOLUME UNITS, CLOCK DRIFT, IST->UTC, INDEX
+# =====================================================================
+
+def test_volume_normalization_angelone_vs_nse(test_db):
+    from signals.option_momentum import OptionMomentumDetector, normalize_volume_to_contracts
+
+    assert normalize_volume_to_contracts(65000, "NIFTY", "quantity") == 1000
+    assert normalize_volume_to_contracts(30000, "BANKNIFTY", "quantity") == 1000
+    assert normalize_volume_to_contracts(1000, "NIFTY", "contracts") == 1000
+
+    # --- Provider 1: Angel One (reports cumulative volume in quantity/shares) ---
+    detector_ao = OptionMomentumDetector(min_pct_change=4.0, strikes_around_atm=3)
+    ao_snap1 = {
+        "provider": "angelone",
+        "volume_unit": "quantity",
+        "data_source": "live",
+        "records": {
+            "underlyingValue": 25850.0,
+            "data": [{
+                "strikePrice": 25850,
+                "CE": {"lastPrice": 100.0, "openInterest": 50000, "totalTradedVolume": 650000}
+            }]
+        }
+    }
+    assert detector_ao.detect_momentum(ao_snap1, symbol="NIFTY", db=test_db) == []
+
+    # +10% price jump, +13,000 quantity (= 200 NIFTY contracts < 1000 min_vol) -> must be rejected
+    ao_snap2_low = {
+        "provider": "angelone",
+        "volume_unit": "quantity",
+        "data_source": "live",
+        "records": {
+            "underlyingValue": 25860.0,
+            "data": [{
+                "strikePrice": 25850,
+                "CE": {"lastPrice": 110.0, "openInterest": 52000, "totalTradedVolume": 663000}
+            }]
+        }
+    }
+    assert detector_ao.detect_momentum(ao_snap2_low, symbol="NIFTY", db=test_db) == []
+
+    # +10% price jump, +65,000 quantity (= 1000 NIFTY contracts >= 1000 min_vol) -> must trigger
+    ao_snap3_pass = {
+        "provider": "angelone",
+        "volume_unit": "quantity",
+        "data_source": "live",
+        "records": {
+            "underlyingValue": 25880.0,
+            "data": [{
+                "strikePrice": 25850,
+                "CE": {"lastPrice": 121.0, "openInterest": 55000, "totalTradedVolume": 728000}
+            }]
+        }
+    }
+    ao_alerts = detector_ao.detect_momentum(ao_snap3_pass, symbol="NIFTY", db=test_db)
+    assert len(ao_alerts) == 1
+    assert ao_alerts[0]["interval_volume"] == 1000
+    assert ao_alerts[0]["volume_unit"] == "contracts"
+
+    # --- Provider 2: NSE (reports volume directly in contracts) ---
+    detector_nse = OptionMomentumDetector(min_pct_change=4.0, strikes_around_atm=3)
+    nse_snap1 = {
+        "provider": "nse",
+        "volume_unit": "contracts",
+        "data_source": "live",
+        "records": {
+            "underlyingValue": 25850.0,
+            "data": [{
+                "strikePrice": 25850,
+                "PE": {"lastPrice": 100.0, "openInterest": 50000, "totalTradedVolume": 10000}
+            }]
+        }
+    }
+    assert detector_nse.detect_momentum(nse_snap1, symbol="NIFTY", db=test_db) == []
+
+    # +10% price jump, +1200 contracts directly -> must trigger without division
+    nse_snap2 = {
+        "provider": "nse",
+        "volume_unit": "contracts",
+        "data_source": "live",
+        "records": {
+            "underlyingValue": 25840.0,
+            "data": [{
+                "strikePrice": 25850,
+                "PE": {"lastPrice": 110.0, "openInterest": 52000, "totalTradedVolume": 11200}
+            }]
+        }
+    }
+    nse_alerts = detector_nse.detect_momentum(nse_snap2, symbol="NIFTY", db=test_db)
+    assert len(nse_alerts) == 1
+    assert nse_alerts[0]["interval_volume"] == 1200
+    assert nse_alerts[0]["volume_unit"] == "contracts"
+
+def test_clock_drift_12h_excluded_from_time_of_day_analytics(test_db):
+    from api.main import get_analytics_breakdown
+
+    drifted_trade = PaperTrade(
+        symbol="^NSEI",
+        direction="BUY_CALL",
+        option_contract="NIFTY 25800 CE",
+        qty=65,
+        initial_qty=65,
+        entry_price=150.0,
+        current_price=180.0,
+        stop_loss=135.0,
+        target_1=170.0,
+        target_2=190.0,
+        target_3=220.0,
+        trailing_stop=135.0,
+        status="CLOSED",
+        gross_pnl=1000.0,
+        net_pnl=950.0,
+        total_transaction_cost=50.0,
+        signal_score=85.0,
+        confidence=80.0,
+        trade_quality_score=85.0,
+        reason="Valid setup with drifted host clock",
+        audit_flag="CLOCK_DRIFT_12H",
+        # Drifted timestamp would land in 00:34 IST (or wrong window)
+        entry_time=datetime(2026, 11, 29, 19, 4, 54, tzinfo=timezone.utc),
+        exit_time=datetime(2026, 11, 29, 19, 15, 0, tzinfo=timezone.utc),
+    )
+    valid_trade = PaperTrade(
+        symbol="^NSEI",
+        direction="BUY_CALL",
+        option_contract="NIFTY 25850 CE",
+        qty=65,
+        initial_qty=65,
+        entry_price=150.0,
+        current_price=180.0,
+        stop_loss=135.0,
+        target_1=170.0,
+        target_2=190.0,
+        target_3=220.0,
+        trailing_stop=135.0,
+        status="CLOSED",
+        gross_pnl=1000.0,
+        net_pnl=950.0,
+        total_transaction_cost=50.0,
+        signal_score=85.0,
+        confidence=80.0,
+        trade_quality_score=85.0,
+        reason="Accurate UTC timestamp",
+        entry_time=datetime(2026, 11, 30, 7, 4, 54, tzinfo=timezone.utc),
+        exit_time=datetime(2026, 11, 30, 7, 15, 0, tzinfo=timezone.utc),
+    )
+    test_db.add(drifted_trade)
+    test_db.add(valid_trade)
+    test_db.commit()
+
+    breakdown = get_analytics_breakdown(test_db)
+    assert breakdown["time_of_day"]["12:00-13:00"]["count"] == 1
+    assert sum(v["count"] for v in breakdown["time_of_day"].values()) == 1
+
+def test_30nov_123454_ist_stored_as_070454_utc(test_db):
+    ist_dt = datetime(2026, 11, 30, 12, 34, 54, tzinfo=IST)
+    utc_dt = ist_dt.astimezone(timezone.utc)
+    assert utc_dt.strftime("%Y-%m-%d %H:%M:%S") == "2026-11-30 07:04:54"
+
+    row = OptionMomentumHistory(
+        symbol="NIFTY",
+        strike=25800,
+        option_type="CE",
+        contract="NIFTY 25800 CE",
+        old_premium=150.0,
+        new_premium=163.95,
+        pct_change=9.3,
+        day_pct_change=131.73,
+        oi_change=5000,
+        volume=12000,
+        interval_volume=1500,
+        volume_unit="contracts",
+        spot_price=25850.0,
+        data_source="live",
+        timestamp=utc_dt
+    )
+    test_db.add(row)
+    test_db.commit()
+
+    saved = test_db.query(OptionMomentumHistory).filter(OptionMomentumHistory.id == row.id).first()
+    saved_utc = saved.timestamp.replace(tzinfo=timezone.utc) if saved.timestamp.tzinfo is None else saved.timestamp.astimezone(timezone.utc)
+    assert saved_utc.strftime("%Y-%m-%d %H:%M:%S") == "2026-11-30 07:04:54"
+    assert saved.volume_unit == "contracts"
+
+def test_contract_snapshot_composite_index_exists(test_db):
+    from sqlalchemy import inspect
+    inspector = inspect(test_db.get_bind())
+    indexes = inspector.get_indexes("contract_snapshots")
+    idx_names = {idx["name"]: idx["column_names"] for idx in indexes}
+    assert "ix_contract_snapshots_contract_timestamp" in idx_names
+    assert idx_names["ix_contract_snapshots_contract_timestamp"] == ["contract", "timestamp"]

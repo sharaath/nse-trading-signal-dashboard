@@ -278,6 +278,7 @@ def run_option_momentum_scan():
                     oi_change=alert["oi_change"],
                     volume=alert["volume"],
                     interval_volume=alert.get("interval_volume", 0),
+                    volume_unit=alert.get("volume_unit", "contracts"),
                     spot_price=alert["spot_price"],
                     data_source=alert.get("data_source", "live"),
                     timestamp=get_current_utc_time()

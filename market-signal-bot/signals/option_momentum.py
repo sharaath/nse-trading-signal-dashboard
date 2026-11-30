@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from signals.option_trades import OptionTradePredictor, TradePlan
 from config.system_settings import get_system_setting_float, get_system_setting_int
 from signals.market_hours import get_current_utc_time
+from db.instruments import get_lot_size
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,22 @@ def cleanup_stale_contract_snapshots(db: Session, max_age_hours: int = 24) -> in
         db.commit()
         logger.info(f"Cleaned up {deleted} stale ContractSnapshot rows older than {max_age_hours}h.")
     return deleted
+
+def normalize_volume_to_contracts(volume: int, symbol: str, volume_unit: str = "contracts") -> int:
+    """
+    Normalizes reported option volume to derivative CONTRACTS before applying threshold rules:
+    - Angel One ('quantity' / 'shares'): divides by instrument lot_size (quantity // lot_size).
+    - NSE ('contracts'): already reported in contracts.
+    """
+    vol_int = max(0, int(volume or 0))
+    unit = (volume_unit or "contracts").lower()
+    if unit in ("quantity", "shares", "qty"):
+        try:
+            lot_size = get_lot_size(symbol)
+            return vol_int // lot_size if lot_size > 0 else vol_int
+        except ValueError:
+            return vol_int
+    return vol_int
 
 def is_option_spike(
     one_min_pct_change: float,
@@ -172,6 +189,9 @@ class OptionMomentumDetector:
 
         prev_snapshot = self.previous_snapshots.get(symbol, {})
         data_source = option_chain.get("data_source", "live")
+        source_volume_unit = option_chain.get("volume_unit") or (
+            "quantity" if option_chain.get("provider") == "angelone" else "contracts"
+        )
 
         for row in data_rows:
             strike = row.get("strikePrice")
@@ -228,9 +248,13 @@ class OptionMomentumDetector:
 
                 one_min_pct = ((last_price - old_price) / old_price * 100.0) if old_price > 0 else 0.0
 
+                # Normalize interval_volume (and cumulative volume) to CONTRACTS before every threshold check
+                interval_vol_contracts = normalize_volume_to_contracts(interval_vol, symbol, source_volume_unit)
+                volume_contracts = normalize_volume_to_contracts(volume, symbol, source_volume_unit)
+
                 # Check Candidate A Spike or separate OI Buildup strictly on 1-minute scan delta
-                spike_fired = is_option_spike(one_min_pct, interval_vol, interval_oi, db=db)
-                buildup_fired = is_oi_buildup(one_min_pct, interval_vol, interval_oi, db=db)
+                spike_fired = is_option_spike(one_min_pct, interval_vol_contracts, interval_oi, db=db)
+                buildup_fired = is_oi_buildup(one_min_pct, interval_vol_contracts, interval_oi, db=db)
 
                 if spike_fired or buildup_fired:
                     trade_plan = self.trade_predictor.generate_trade_plan(
@@ -240,7 +264,7 @@ class OptionMomentumDetector:
                         one_min_pct_change=one_min_pct,
                         day_pct_change=day_pct_chg,
                         oi_change=interval_oi,
-                        volume=interval_vol,
+                        volume=interval_vol_contracts,
                         spot_price=spot_price,
                         atm_strike=atm_strike,
                         db=db
@@ -256,8 +280,9 @@ class OptionMomentumDetector:
                         "pct_change": round(one_min_pct, 2),
                         "day_pct_change": round(day_pct_chg, 2),
                         "oi_change": interval_oi,
-                        "volume": volume,
-                        "interval_volume": interval_vol,
+                        "volume": volume_contracts,
+                        "interval_volume": interval_vol_contracts,
+                        "volume_unit": "contracts",
                         "spot_price": spot_price,
                         "data_source": data_source,
                         "timestamp": get_current_utc_time().isoformat(),
@@ -309,6 +334,9 @@ class OptionMomentumDetector:
 
         step = 50 if "NIFTY" in symbol and "BANK" not in symbol else 100
         atm_strike = int(round(spot_price / step) * step)
+        source_volume_unit = option_chain.get("volume_unit") or (
+            "quantity" if option_chain.get("provider") == "angelone" else "contracts"
+        )
 
         setups: List[Dict[str, Any]] = []
         for row in data_rows:
@@ -324,7 +352,8 @@ class OptionMomentumDetector:
                 last_price = float(opt_data.get("lastPrice", 0.0))
                 oi = int(opt_data.get("openInterest", 0))
                 oi_change = int(opt_data.get("changeinOpenInterest", 0))
-                volume = int(opt_data.get("totalTradedVolume", 0))
+                raw_volume = int(opt_data.get("totalTradedVolume", 0))
+                volume = normalize_volume_to_contracts(raw_volume, symbol, source_volume_unit)
                 pct_chg = float(opt_data.get("pChange", 0.0))
 
                 if last_price <= 5.0:
@@ -365,6 +394,7 @@ class OptionMomentumDetector:
                             "oi_change": oi_change,
                             "volume": volume,
                             "interval_volume": volume,
+                            "volume_unit": "contracts",
                             "spot_price": spot_price,
                             "data_source": option_chain.get("data_source", "live"),
                             "timestamp": get_current_utc_time().isoformat(),
