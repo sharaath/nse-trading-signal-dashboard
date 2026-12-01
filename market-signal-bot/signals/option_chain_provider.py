@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List
 
 from signals.greeks import calculate_greeks, find_implied_volatility
+from signals.providers.angelone_rate_limiter import ANGEL_RATE_LIMITER
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ class NSEOptionChainProvider:
             spot_name = "SENSEX" if is_sensex else ("Nifty 50" if symbol == "NIFTY" else "Nifty Bank")
             spot_exch = "BSE" if is_sensex else "NSE"
             scrip_exch = "BFO" if is_sensex else "NFO"
-            spot_res = sc.ltpData(spot_exch, spot_name, spot_token)
+            spot_res = ANGEL_RATE_LIMITER.call(sc.ltpData, spot_exch, spot_name, spot_token)
             if not spot_res or not spot_res.get("status") or not spot_res.get("data"):
                 return None
             
@@ -108,7 +109,7 @@ class NSEOptionChainProvider:
             strikes = [atm + (i * step) for i in range(-3, 4)]
 
             if symbol not in self._angel_scrip_cache:
-                s_res = sc.searchScrip(scrip_exch, "SENSEX" if is_sensex else symbol)
+                s_res = ANGEL_RATE_LIMITER.call(sc.searchScrip, scrip_exch, "SENSEX" if is_sensex else symbol)
                 if s_res and s_res.get("status") and s_res.get("data"):
                     self._angel_scrip_cache[symbol] = s_res["data"]
             
@@ -211,7 +212,7 @@ class NSEOptionChainProvider:
             market_data_fetched = False
             try:
                 # Angel One getMarketData accepts up to 50 tokens in exchangeTokens dict
-                quote_res = sc.getMarketData("FULL", {scrip_exch: token_list})
+                quote_res = ANGEL_RATE_LIMITER.call(sc.getMarketData, "FULL", {scrip_exch: token_list})
                 if quote_res and quote_res.get("status") and quote_res.get("data"):
                     fetched_items = quote_res["data"].get("fetched", [])
                     for q in fetched_items:
@@ -278,7 +279,7 @@ class NSEOptionChainProvider:
                 for tok, meta in token_map.items():
                     st = meta["strike"]
                     opt_type = meta["opt_type"]
-                    q = sc.ltpData(scrip_exch, meta["tradingsymbol"], tok)
+                    q = ANGEL_RATE_LIMITER.call(sc.ltpData, scrip_exch, meta["tradingsymbol"], tok)
                     if q and q.get("status") and q.get("data"):
                         ltp = float(q["data"].get("ltp", 0.0))
                         close = float(q["data"].get("close", ltp) or ltp)

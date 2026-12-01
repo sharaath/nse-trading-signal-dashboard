@@ -579,7 +579,7 @@ def test_volume_normalization_angelone_vs_nse(test_db):
             "underlyingValue": 25850.0,
             "data": [{
                 "strikePrice": 25850,
-                "CE": {"lastPrice": 100.0, "openInterest": 50000, "totalTradedVolume": 650000}
+                "CE": {"lastPrice": 100.0, "openInterest": 6500000, "totalTradedVolume": 650000}
             }]
         }
     }
@@ -594,7 +594,7 @@ def test_volume_normalization_angelone_vs_nse(test_db):
             "underlyingValue": 25860.0,
             "data": [{
                 "strikePrice": 25850,
-                "CE": {"lastPrice": 110.0, "openInterest": 52000, "totalTradedVolume": 663000}
+                "CE": {"lastPrice": 110.0, "openInterest": 6502000, "totalTradedVolume": 663000}
             }]
         }
     }
@@ -609,7 +609,7 @@ def test_volume_normalization_angelone_vs_nse(test_db):
             "underlyingValue": 25880.0,
             "data": [{
                 "strikePrice": 25850,
-                "CE": {"lastPrice": 121.0, "openInterest": 55000, "totalTradedVolume": 728000}
+                "CE": {"lastPrice": 121.0, "openInterest": 6505000, "totalTradedVolume": 728000}
             }]
         }
     }

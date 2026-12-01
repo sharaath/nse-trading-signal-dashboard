@@ -266,9 +266,13 @@ class OptionMomentumDetector:
                     logger.debug(f"Skipping {contract_str}: premium ₹{last_price:.2f} > max_premium ₹{max_premium:.2f}")
                     continue
 
-                # 3. Minimum OI filter (when OI field is reported)
-                if "openInterest" in opt_data and min_oi > 0 and oi < min_oi:
-                    logger.debug(f"Skipping {contract_str}: OI {oi:,} < min_option_oi {min_oi:,}")
+                # 3. Minimum OI filter in CONTRACTS (normalize Angel One quantity -> contracts via lot_size)
+                oi_contracts = normalize_volume_to_contracts(oi, symbol, source_volume_unit)
+                if "openInterest" in opt_data and min_oi > 0 and oi_contracts < min_oi:
+                    logger.debug(
+                        f"Skipping {contract_str}: OI {oi_contracts:,} contracts "
+                        f"(raw={oi:,} {source_volume_unit}) < min_option_oi {min_oi:,}"
+                    )
                     continue
 
                 # 4. Spread filter ONLY when valid bid > 0 and ask > 0
@@ -340,9 +344,10 @@ class OptionMomentumDetector:
 
                 one_min_pct = ((last_price - old_price) / old_price * 100.0) if old_price > 0 else 0.0
 
-                # Normalize interval_volume (and cumulative volume) to CONTRACTS before every threshold check
+                # Normalize interval_volume (and cumulative volume / OI) to CONTRACTS before every threshold check
                 interval_vol_contracts = normalize_volume_to_contracts(interval_vol, symbol, source_volume_unit)
                 volume_contracts = normalize_volume_to_contracts(volume, symbol, source_volume_unit)
+                oi_contracts = normalize_volume_to_contracts(oi, symbol, source_volume_unit)
 
                 # Check Candidate A Spike or separate OI Buildup strictly on 1-minute scan delta
                 spike_fired = is_option_spike(one_min_pct, interval_vol_contracts, interval_oi, db=db)
@@ -383,7 +388,7 @@ class OptionMomentumDetector:
                         "pct_change": round(one_min_pct, 2),
                         "day_pct_change": round(day_pct_chg, 2),
                         "oi_change": interval_oi,
-                        "open_interest": oi,
+                        "open_interest": oi_contracts,
                         "volume": volume_contracts,
                         "interval_volume": interval_vol_contracts,
                         "volume_unit": "contracts",
@@ -463,15 +468,17 @@ class OptionMomentumDetector:
                     continue
 
                 last_price = float(opt_data.get("lastPrice", 0.0))
-                oi = int(opt_data.get("openInterest", 0))
+                raw_oi = int(opt_data.get("openInterest", 0))
+                oi = normalize_volume_to_contracts(raw_oi, symbol, source_volume_unit)
                 oi_change = int(opt_data.get("changeinOpenInterest", 0))
                 raw_volume = int(opt_data.get("totalTradedVolume", 0))
                 volume = normalize_volume_to_contracts(raw_volume, symbol, source_volume_unit)
                 pct_chg = float(opt_data.get("pChange", 0.0))
+                min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
 
                 if last_price <= 5.0:
                     continue
-                if volume > 0 and volume < 1000 and oi < 10000:
+                if volume > 0 and volume < 1000 and oi < min_oi:
                     continue
 
                 is_momentum = pct_chg >= 4.0 and (oi_change > 0 or volume >= 2000 or oi >= 20000)

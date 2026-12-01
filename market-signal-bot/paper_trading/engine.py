@@ -1,14 +1,17 @@
+import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Optional, List, Dict
+from typing import Any, Optional, List, Dict, Callable
 from sqlalchemy.orm import Session
 
-from db.models import PaperTrade, SystemSettings, UserSubscription, OptionMomentumHistory
+from db.models import PaperTrade, SystemSettings, UserSubscription, OptionMomentumHistory, DataQuality
 from signals.option_chain_provider import NSEOptionChainProvider
 from signals.option_trades import append_status_banner_to_alert
 from worker.option_scanner import send_telegram_alert, edit_telegram_alert
 from signals.providers import get_data_provider
+from signals.providers.realtime_provider import GLOBAL_MARKET_CACHE
+from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
 from signals.market_hours import get_current_utc_time, IST
 from signals.price_sanity import TickSanityChecker
 from signals.engine import calculate_wilder_atr
@@ -127,12 +130,20 @@ class PaperTradingManager:
             else:
                 dispatch_alert(fallback_msg)
 
+        chain_cache: Dict[str, Dict[str, Any]] = {}
+        def _get_chain_cached(sym_key: str) -> Dict[str, Any]:
+            if sym_key not in chain_cache:
+                chain_cache[sym_key] = self.chain_provider.get_full_chain(sym_key)
+            return chain_cache[sym_key]
+
+        provider = get_data_provider()
+
         # Check and process PENDING limit orders (Plan B)
         for p_trade in pending_trades:
             try:
                 now_u = get_current_utc_time()
                 sym_clean = "NIFTY" if "NIFTY" in p_trade.symbol.upper() else ("BANKNIFTY" if "BANK" in p_trade.symbol.upper() else p_trade.symbol)
-                chain = self.chain_provider.get_full_chain(sym_clean)
+                chain = _get_chain_cached(sym_clean)
                 digits = [int(p) for p in p_trade.option_contract.replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
                 strike_num = digits[0] if digits else 24000
                 opt_type = "CE" if "CALL" in p_trade.direction else "PE"
@@ -171,11 +182,12 @@ class PaperTradingManager:
                 logger.error(f"Error checking pending trade {p_trade.id}: {e}")
         db.commit()
 
-        provider = get_data_provider()
-
         for trade in active_trades:
             try:
-                # 1. Fetch Spot history for ATR calculation
+                now_utc = get_current_utc_time()
+                self.check_live_data_gap(db=db, trade=trade, provider=provider, now_utc=now_utc, notify_fn=dispatch_alert)
+
+                # 1. Fetch Spot history for ATR calculation (uses 15s candle cache)
                 spot_df = provider.get_history(trade.symbol, interval="15m", period="5d")
                 if spot_df.empty:
                     continue
@@ -183,9 +195,9 @@ class PaperTradingManager:
                 atr_series = calculate_wilder_atr(spot_df, period=14)
                 atr = float(atr_series.iloc[-1]) if not atr_series.empty else spot_price * 0.005
 
-                # 2. Fetch live option chain & contract price
+                # 2. Fetch live option chain & contract price (shared per-tick symbol cache)
                 sym_clean = "NIFTY" if "NIFTY" in trade.symbol.upper() else ("BANKNIFTY" if "BANK" in trade.symbol.upper() else trade.symbol)
-                chain = self.chain_provider.get_full_chain(sym_clean)
+                chain = _get_chain_cached(sym_clean)
                 option_ltp = 0.0
                 option_delta = 0.55 if "CALL" in trade.direction else -0.55
                 option_spread = 0.005
@@ -297,6 +309,114 @@ class PaperTradingManager:
 
             except Exception as e:
                 logger.error(f"Error updating paper trade {trade.id}: {e}")
+                RUNTIME_TELEMETRY.record_error("PaperTradingMonitor", f"Trade {trade.id}: {e}")
+
+    def check_live_data_gap(
+        self,
+        db: Session,
+        trade: PaperTrade,
+        provider: Any = None,
+        now_utc: Optional[datetime] = None,
+        notify_fn: Optional[Callable[[str], None]] = None
+    ) -> bool:
+        """
+        Detects when live market data is stale for more than `data_gap_stale_seconds` (default 30s)
+        or WebSocket is disconnected while a live PaperTrade is ACTIVE.
+        Logs a DATA_GAP event on the trade and sends ONE Telegram warning per trade.
+        Returns True if a new DATA_GAP event was logged.
+        """
+        if trade.status != "ACTIVE" or (trade.data_source or "live").lower() != "live":
+            return False
+
+        now_u = now_utc or get_current_utc_time()
+        if now_u.tzinfo is None:
+            now_u = now_u.replace(tzinfo=timezone.utc)
+
+        stale_limit = get_system_setting_float("data_gap_stale_seconds", 30.0, db=db)
+        sym_u = (trade.symbol or "").upper()
+        if "BANK" in sym_u:
+            cache_key, dq_sym = "NSE:NIFTYBANK-INDEX", "BANK_NIFTY"
+        elif "BSESN" in sym_u or "SENSEX" in sym_u:
+            cache_key, dq_sym = "BSE:SENSEX-INDEX", "SENSEX"
+        else:
+            cache_key, dq_sym = "NSE:NIFTY50-INDEX", "NIFTY"
+
+        tick = GLOBAL_MARKET_CACHE.get_data(cache_key)
+        is_stale = False
+        stale_secs = 0.0
+        gap_reason = ""
+
+        if tick and tick.get("timestamp"):
+            tick_ts = tick["timestamp"]
+            if tick_ts.tzinfo is None:
+                tick_ts = tick_ts.replace(tzinfo=timezone.utc)
+            stale_secs = max(0.0, (now_u - tick_ts).total_seconds())
+            if stale_secs > stale_limit:
+                is_stale = True
+                gap_reason = f"Live tick stale for {stale_secs:.1f}s (> {stale_limit:.0f}s)"
+
+        if not is_stale and provider is not None and getattr(provider, "is_realtime", False):
+            if not getattr(provider, "websocket_connected", True):
+                is_stale = True
+                gap_reason = "WebSocket feed disconnected"
+                if tick and tick.get("timestamp"):
+                    tick_ts = tick["timestamp"].replace(tzinfo=timezone.utc) if tick["timestamp"].tzinfo is None else tick["timestamp"]
+                    stale_secs = max(stale_limit, (now_u - tick_ts).total_seconds())
+                else:
+                    stale_secs = stale_limit + 1.0
+
+        if not is_stale:
+            dq = db.query(DataQuality).filter(DataQuality.symbol == dq_sym).first()
+            if dq and ((dq.age_seconds or 0.0) > stale_limit or dq.data_status in ("STALE", "DISCONNECTED")):
+                is_stale = True
+                stale_secs = float(dq.age_seconds or stale_limit + 1.0)
+                gap_reason = f"DataQuality status={dq.data_status} (age={stale_secs:.1f}s)"
+
+        if not is_stale:
+            return False
+
+        if getattr(trade, "data_gap_warned", False):
+            return False
+
+        trade.data_gap_count = int(getattr(trade, "data_gap_count", 0) or 0) + 1
+        trade.data_gap_warned = True
+
+        existing_events: List[Dict[str, Any]] = []
+        if getattr(trade, "trade_events", None):
+            try:
+                parsed = json.loads(trade.trade_events)
+                if isinstance(parsed, list):
+                    existing_events = parsed
+            except Exception:
+                existing_events = []
+
+        existing_events.append({
+            "event": "DATA_GAP",
+            "timestamp": now_u.isoformat(),
+            "stale_seconds": round(stale_secs, 1),
+            "reason": gap_reason,
+            "contract": trade.option_contract,
+        })
+        trade.trade_events = json.dumps(existing_events)
+        db.commit()
+
+        logger.warning(f"[DATA_GAP] Trade #{trade.id} ({trade.option_contract}): {gap_reason}")
+        warn_msg = (
+            f"⚠️ *LIVE DATA GAP WARNING*\n\n"
+            f"*Contract:* `{trade.option_contract}` (Trade `#{trade.id}`)\n"
+            f"*Issue:* {gap_reason}\n"
+            f"_Monitoring continues safely; bad ticks are ignored._"
+        )
+        if notify_fn:
+            try:
+                notify_fn(warn_msg)
+            except Exception as ex:
+                logger.error(f"Error sending DATA_GAP warning: {ex}")
+        else:
+            chat_id = getattr(trade, "telegram_chat_id", None) or os.environ.get("TELEGRAM_CHAT_ID")
+            if chat_id:
+                send_telegram_alert(warn_msg, chat_id)
+        return True
 
     def evaluate_pending_limit_trade(
         self,

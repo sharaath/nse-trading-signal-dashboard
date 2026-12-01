@@ -737,5 +737,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     record_alert_dispatched(contract_key, current_price, db=db)
     except Exception as e:
         logger.error(f"Error executing option momentum scan: {e}")
+        from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
+        RUNTIME_TELEMETRY.record_error("OptionScanner", str(e))
     finally:
         db.close()

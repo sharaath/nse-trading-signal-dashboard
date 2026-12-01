@@ -200,6 +200,9 @@ class PaperTrade(Base):
     slippage_r = Column(Float, default=0.0)
     extension_pct = Column(Float, nullable=True)
     extension_atr = Column(Float, nullable=True)
+    data_gap_count = Column(Integer, default=0)
+    data_gap_warned = Column(Boolean, default=False)
+    trade_events = Column(String, nullable=True)
     strategy_version = Column(String, default="v3")
     audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, PHANTOM_LIMIT_FILL, SIMULATED_DATA, OFF_HOURS_TEST, BAD_TICK_EXIT
 

@@ -40,6 +40,12 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "iv_warn_multiplier": "1.3",
     "adx_strong_trend_threshold": "25.0",
 
+    # Phase 4: Reliability, Rate Limiting & Data Gap Alerts
+    "angel_max_req_per_sec": "3.0",
+    "angel_candle_cache_seconds": "15.0",
+    "data_gap_stale_seconds": "30.0",
+    "daily_summary_time_ist": "15:45",
+
     # Risk & Session limits
     "max_daily_loss": "5000",
     "max_daily_trades": "3",

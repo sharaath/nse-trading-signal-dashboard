@@ -5,10 +5,12 @@ import threading
 import logging
 import pandas as pd
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 
 from signals.providers.base import MarketDataProvider
 from signals.providers.realtime_provider import GLOBAL_MARKET_CACHE
+from signals.providers.angelone_rate_limiter import ANGEL_RATE_LIMITER, RUNTIME_TELEMETRY
+from config.system_settings import get_system_setting_float
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +82,14 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         self.reconnect_attempts = 0
         self._reconnecting = False
         self._reconnect_lock = threading.Lock()
+        self._stop_reconnect = threading.Event()
         self._ws_thread = None
         self.max_reconnect_delay = 30
         self.base_reconnect_delay = 2
         self.settle_reconnect_delay = 1.5
+        self._candle_cache: Dict[tuple, tuple] = {}
+        self._candle_cache_lock = threading.Lock()
+        self.ws_event_log: List[Dict[str, Any]] = []
 
         if self.is_connected:
             # Check for simulated auth failure
@@ -129,7 +135,7 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             totp = pyotp.TOTP(self.totp_key).at(timestamp)
             if not self.smart_client:
                 self.smart_client = SmartConnect(api_key=self.api_key)
-            data = self.smart_client.generateSession(self.client_code, self.pin, totp)
+            data = ANGEL_RATE_LIMITER.call(self.smart_client.generateSession, self.client_code, self.pin, totp)
             if data and data.get("status"):
                 self.jwt_token = data["data"]["jwtToken"]
                 self.feed_token = data["data"]["feedToken"]
@@ -167,7 +173,11 @@ class AngelOneMarketDataProvider(MarketDataProvider):
 
             # Test token validity; if expired, auto-refresh seamlessly
             try:
-                profile = self.smart_client.getProfile(self.smart_client.refreshToken) if hasattr(self.smart_client, 'refreshToken') and self.smart_client.refreshToken else None
+                profile = (
+                    ANGEL_RATE_LIMITER.call(self.smart_client.getProfile, self.smart_client.refreshToken)
+                    if hasattr(self.smart_client, 'refreshToken') and self.smart_client.refreshToken
+                    else None
+                )
             except Exception:
                 if self.pin and self.totp_key:
                     logger.info("Existing Angel One token appears expired. Performing auto-refresh...")
@@ -181,7 +191,7 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     ("NSE:NIFTYBANK-INDEX", "NSE", "99926009", "Nifty Bank"),
                     ("BSE:SENSEX-INDEX", "BSE", "99919000", "SENSEX")
                 ]:
-                    res = self.smart_client.ltpData(exch, name, tok_id)
+                    res = ANGEL_RATE_LIMITER.call(self.smart_client.ltpData, exch, name, tok_id)
                     if res and res.get("status") and res.get("data"):
                         ltp_val = float(res["data"].get("ltp", 0.0))
                         if ltp_val > 0:
@@ -231,25 +241,54 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             except Exception:
                 pass
 
+    def _record_ws_event(self, event_type: str, detail: str = "", level: str = "info"):
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": event_type,
+            "detail": detail,
+        }
+        self.ws_event_log.append(entry)
+        if len(self.ws_event_log) > 200:
+            del self.ws_event_log[:-200]
+        RUNTIME_TELEMETRY.record_ws_event(event_type, detail)
+        msg = f"[WEBSOCKET_{event_type}] {detail}".strip()
+        if level == "warning":
+            logger.warning(msg)
+        elif level == "error":
+            logger.error(msg)
+            RUNTIME_TELEMETRY.record_error("WebSocket", detail)
+        else:
+            logger.info(msg)
+
+    def compute_reconnect_delay(self, attempt_idx: int) -> float:
+        """Exponential backoff capped at max_reconnect_delay."""
+        return min(self.base_reconnect_delay * (2 ** max(0, int(attempt_idx))), self.max_reconnect_delay)
+
     def _schedule_reconnect(self):
         """Schedules reconnection with exponential backoff in a separate supervisor thread, ensuring only a single supervisor runs."""
         with self._reconnect_lock:
-            if self._reconnecting:
+            if self._reconnecting or self._stop_reconnect.is_set():
                 return
             self._reconnecting = True
 
         def reconnect_worker():
             try:
-                delay = min(self.base_reconnect_delay * (2 ** self.reconnect_attempts), self.max_reconnect_delay)
+                delay = self.compute_reconnect_delay(self.reconnect_attempts)
                 self.reconnect_attempts += 1
-                logger.info(f"[WEBSOCKET_RECONNECT_ATTEMPT] Scheduling reconnect attempt {self.reconnect_attempts} in {delay}s...")
-                time.sleep(delay)
+                self._record_ws_event(
+                    "RECONNECT_ATTEMPT",
+                    f"Attempt #{self.reconnect_attempts} scheduled in {delay:.2f}s (exponential backoff).",
+                    level="info"
+                )
+                if self._stop_reconnect.wait(delay):
+                    return
 
                 # 1. Clean up previous socket and thread completely to prevent concurrent connections and 429 errors
                 self._close_existing_socket()
 
                 # 2. Settle period to allow broker-side connection slot to release and avoid 429
-                time.sleep(self.settle_reconnect_delay)
+                if self._stop_reconnect.wait(self.settle_reconnect_delay):
+                    return
 
                 # 3. Session refresh if credentials exist to avoid connecting with expired tokens
                 if self.pin and self.totp_key:
@@ -257,17 +296,22 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     self.refresh_session()
 
                 clean_jwt = self.jwt_token.replace("Bearer ", "").strip() if self.jwt_token else ""
-                
+
                 # 4. Launch new connection cleanly
                 self._init_live_websocket(clean_jwt)
 
                 # 5. Hold lock for settling period while socket establishes to prevent rapid re-entry
                 for _ in range(10):
-                    if self.websocket_connected:
+                    if self.websocket_connected or self._stop_reconnect.is_set():
                         break
                     time.sleep(0.5)
+
+                if self.websocket_connected:
+                    self._record_ws_event("RECONNECTED", f"WebSocket reconnected on attempt #{self.reconnect_attempts}.", level="info")
+                else:
+                    self._record_ws_event("RECONNECT_PENDING", f"WebSocket not yet open after attempt #{self.reconnect_attempts}.", level="warning")
             except Exception as e:
-                logger.error(f"Error in WebSocket reconnect worker: {e}")
+                self._record_ws_event("RECONNECT_FAILED", f"Reconnect worker error: {e}", level="error")
             finally:
                 with self._reconnect_lock:
                     self._reconnecting = False
@@ -316,9 +360,13 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     logger.error(f"Error parsing Angel One tick: {ex}")
 
             def on_open(wsapp):
+                was_reconnecting = self.reconnect_attempts > 0
                 self.websocket_connected = True
                 self.reconnect_attempts = 0
-                logger.info("[WEBSOCKET_CONNECTED] Angel One SmartWebSocketV2 opened.")
+                if was_reconnecting:
+                    self._record_ws_event("RECONNECTED", "Angel One SmartWebSocketV2 reconnected.", level="info")
+                else:
+                    self._record_ws_event("CONNECTED", "Angel One SmartWebSocketV2 opened.", level="info")
                 # Subscribe to Nifty 50, Bank Nifty (NSE) and SENSEX (BSE) index tokens
                 token_list = [
                     {"exchangeType": 1, "tokens": ["99926000", "99926009"]},
@@ -333,15 +381,15 @@ class AngelOneMarketDataProvider(MarketDataProvider):
 
             def on_close(wsapp, *args, **kwargs):
                 self.websocket_connected = False
-                logger.warning("[WEBSOCKET_DISCONNECTED] Angel One SmartWebSocketV2 closed.")
+                self._record_ws_event("DISCONNECTED", f"Angel One SmartWebSocketV2 closed (args={args}).", level="warning")
                 self._schedule_reconnect()
 
             def on_error(wsapp, error):
-                logger.error(f"Angel One SmartWebSocketV2 error: {error}")
                 err_str = str(error)
-                if "Max retry attempt reached" in err_str or "Connection closed" in err_str:
+                self._record_ws_event("ERROR", f"Angel One SmartWebSocketV2 error: {err_str}", level="error")
+                if "Max retry attempt reached" in err_str or "Connection closed" in err_str or "closed" in err_str.lower():
                     self.websocket_connected = False
-                    logger.warning("[WEBSOCKET_DISCONNECTED] SmartWebSocketV2 max retries reached.")
+                    self._record_ws_event("DISCONNECTED", f"SmartWebSocketV2 disconnected on error: {err_str}", level="warning")
                     self._schedule_reconnect()
 
             self.smart_ws = SmartWebSocketV2(
@@ -414,7 +462,7 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             token = "99926000"
             base_price = 100.0
 
-        # Attempt live SmartAPI getCandleData
+        # Attempt live SmartAPI getCandleData (with ~15s candle cache & central <=3 req/s limiter)
         if self.smart_client:
             try:
                 interval_map = {
@@ -425,6 +473,14 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     "1d": "ONE_DAY"
                 }
                 angel_interval = interval_map.get(interval, "FIFTEEN_MINUTE")
+                cache_ttl = get_system_setting_float("angel_candle_cache_seconds", 15.0)
+                cache_key = (id(self.smart_client), token, angel_interval, period)
+                now_mono = time.monotonic()
+                with self._candle_cache_lock:
+                    cached = self._candle_cache.get(cache_key)
+                    if cached and (now_mono - cached[0]) < cache_ttl:
+                        return cached[1].copy()
+
                 now = datetime.now(timezone.utc)
                 from_date = now - timedelta(days=5)
 
@@ -435,11 +491,11 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     "fromdate": from_date.strftime("%Y-%m-%d %H:%M"),
                     "todate": now.strftime("%Y-%m-%d %H:%M")
                 }
-                res = self.smart_client.getCandleData(params)
+                res = ANGEL_RATE_LIMITER.call(self.smart_client.getCandleData, params)
                 if isinstance(res, dict) and (res.get("errorCode") == "AG8001" or res.get("message") == "Invalid Token"):
                     logger.warning("Angel One token expired (AG8001). Auto-refreshing session via TOTP...")
                     if self.refresh_session():
-                        res = self.smart_client.getCandleData(params)
+                        res = ANGEL_RATE_LIMITER.call(self.smart_client.getCandleData, params)
                 if res and res.get("status") and res.get("data"):
                     # Format: [timestamp, open, high, low, close, volume]
                     df_live = pd.DataFrame(res["data"], columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"])
@@ -447,9 +503,12 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     df_live.set_index("Date", inplace=True)
                     df_live.drop(columns=["Timestamp"], inplace=True)
                     if not df_live.empty:
+                        with self._candle_cache_lock:
+                            self._candle_cache[cache_key] = (time.monotonic(), df_live.copy())
                         return df_live
             except Exception as e:
                 logger.error(f"Error querying Angel One getCandleData: {e}")
+                RUNTIME_TELEMETRY.record_error("AngelOne_getCandleData", str(e))
 
         # Fallback simulation series for testing
         freq_map = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h"}
@@ -492,6 +551,14 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                 "15m": "FIFTEEN_MINUTE",
             }
             angel_interval = interval_map.get(interval, "ONE_MINUTE")
+            cache_ttl = get_system_setting_float("angel_candle_cache_seconds", 15.0)
+            cache_key = (id(self.smart_client), str(symboltoken), angel_interval, lookback_minutes)
+            now_mono = time.monotonic()
+            with self._candle_cache_lock:
+                cached = self._candle_cache.get(cache_key)
+                if cached and (now_mono - cached[0]) < cache_ttl:
+                    return cached[1].copy()
+
             now = datetime.now(timezone.utc)
             from_dt = now - timedelta(minutes=max(60, lookback_minutes))
             params = {
@@ -501,15 +568,18 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                 "fromdate": from_dt.strftime("%Y-%m-%d %H:%M"),
                 "todate": now.strftime("%Y-%m-%d %H:%M"),
             }
-            res = self.smart_client.getCandleData(params)
+            res = ANGEL_RATE_LIMITER.call(self.smart_client.getCandleData, params)
             if isinstance(res, dict) and (res.get("errorCode") == "AG8001" or res.get("message") == "Invalid Token"):
                 if self.refresh_session():
-                    res = self.smart_client.getCandleData(params)
+                    res = ANGEL_RATE_LIMITER.call(self.smart_client.getCandleData, params)
             if res and res.get("status") and res.get("data"):
                 df_opt = pd.DataFrame(res["data"], columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"])
                 df_opt["Date"] = pd.to_datetime(df_opt["Timestamp"])
                 df_opt.set_index("Date", inplace=True)
                 df_opt.drop(columns=["Timestamp"], inplace=True)
+                if not df_opt.empty:
+                    with self._candle_cache_lock:
+                        self._candle_cache[cache_key] = (time.monotonic(), df_opt.copy())
                 return df_opt
         except Exception as e:
             logger.debug(f"Could not fetch contract candles for token {symboltoken}: {e}")
@@ -530,9 +600,9 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         else:
             return pd.DataFrame()
         try:
-            res = self.smart_client.searchScrip("NFO", f"{base_sym}FUT")
+            res = ANGEL_RATE_LIMITER.call(self.smart_client.searchScrip, "NFO", f"{base_sym}FUT")
             if not res or not res.get("status") or not res.get("data"):
-                res = self.smart_client.searchScrip("NFO", base_sym)
+                res = ANGEL_RATE_LIMITER.call(self.smart_client.searchScrip, "NFO", base_sym)
             if res and res.get("status") and res.get("data"):
                 fut_candidates = [
                     x for x in res["data"]

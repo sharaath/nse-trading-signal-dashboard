@@ -20,6 +20,7 @@ from db.models import init_db, SignalHistory, UserSubscription, StrategyState, P
 from db.instruments import get_instrument_metadata, get_lot_size
 from signals.providers import YFinanceDataProvider, get_data_provider
 from signals.providers.realtime_provider import RealTimeMarketDataProvider, GLOBAL_MARKET_CACHE
+from signals.providers.angelone_rate_limiter import ANGEL_RATE_LIMITER, RUNTIME_TELEMETRY
 from signals.engine import calculate_consensus_signal
 from signals.strike_selector import score_and_select_best_strike
 from paper_trading.engine import PaperTradingManager
@@ -156,7 +157,7 @@ def perform_market_audit(db: Session, provider=None):
                             exch = "BSE" if "SENSEX" in cache_key else "NSE"
                             name = "SENSEX" if "SENSEX" in cache_key else ("Nifty Bank" if "BANK" in cache_key else "Nifty 50")
                             tok_id = "99919000" if "SENSEX" in cache_key else ("99926009" if "BANK" in cache_key else "99926000")
-                            res = provider.smart_client.ltpData(exch, name, tok_id)
+                            res = ANGEL_RATE_LIMITER.call(provider.smart_client.ltpData, exch, name, tok_id)
                             if res and res.get("status") and res.get("data"):
                                 ltp_val = float(res["data"].get("ltp", 0.0))
                                 if ltp_val > 0:
@@ -1040,6 +1041,7 @@ def monitor_active_trades_tick():
             paper_mgr.update_active_trades(db)
     except Exception as e:
         print(f"Error in monitor_active_trades_tick: {e}")
+        RUNTIME_TELEMETRY.record_error("ActiveTradeMonitor", str(e))
     finally:
         db.close()
 
@@ -1151,7 +1153,12 @@ def main():
             finally:
                 db_clean.close()
 
+        def run_daily_summary_1545():
+            from worker.daily_summary import run_daily_v3_summary_job
+            run_daily_v3_summary_job()
+
         scheduler.add_job(daily_angel_session_refresh, 'cron', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
+        scheduler.add_job(run_daily_summary_1545, 'cron', day_of_week='mon-fri', hour=15, minute=45, timezone=IST)
         scheduler.add_job(run_daily_snapshot_cleanup, 'cron', day_of_week='mon-fri', hour=16, minute=0, timezone=IST)
         scheduler.add_job(run_market_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
         scheduler.add_job(run_option_momentum_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
