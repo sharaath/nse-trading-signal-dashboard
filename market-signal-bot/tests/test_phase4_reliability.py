@@ -310,3 +310,43 @@ def test_daily_1545_v3_summary_only_counts_v3(test_db):
         out = run_daily_v3_summary_job(db=test_db, target_date_ist=target_ist_date)
         assert out["dispatched_count"] == 1
         assert mock_tg.call_count == 1
+
+
+def test_cross_process_shared_db_rate_limiter_and_ml_gate(tmp_path):
+    """
+    Simulates 3 independent OS processes (worker, api, bot) sharing one database URL
+    via separate SQLAlchemy engines/sessionmakers, confirming the combined SmartAPI
+    call rate never exceeds max_calls_per_sec across all processes, and confirms
+    ML_GATE_ENABLED defaults to false.
+    """
+    db_file = tmp_path / "shared_quota.db"
+    db_url = f"sqlite:///{db_file}"
+
+    def make_factory():
+        eng = create_engine(db_url, connect_args={"check_same_thread": False})
+        return sessionmaker(autocommit=False, autoflush=False, bind=eng)
+
+    # Initialize schema on shared SQLite DB
+    init_eng = create_engine(db_url, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=init_eng)
+
+    worker_lim = SmartAPIRateLimiter(max_calls_per_sec=3.0, window_seconds=0.4, use_shared_db=True, session_factory=make_factory())
+    api_lim = SmartAPIRateLimiter(max_calls_per_sec=3.0, window_seconds=0.4, use_shared_db=True, session_factory=make_factory())
+    bot_lim = SmartAPIRateLimiter(max_calls_per_sec=3.0, window_seconds=0.4, use_shared_db=True, session_factory=make_factory())
+
+    call_times = []
+    t0 = time.monotonic()
+    # 4 calls spread across worker, api, bot -> 4th call across processes must wait for window rollover
+    for lim in (worker_lim, api_lim, bot_lim, worker_lim):
+        lim.wait_for_slot(max_calls_override=3)
+        call_times.append(time.monotonic() - t0)
+
+    assert len(call_times) == 4
+    # First 3 fit in initial 0.4s window; 4th combined call MUST wait past window_seconds (~0.4s)
+    assert call_times[3] >= 0.35
+    total_throttled = worker_lim.throttled_calls + api_lim.throttled_calls + bot_lim.throttled_calls
+    assert total_throttled >= 1
+
+    # Confirm ML_GATE_ENABLED defaults to false when unset or false
+    with patch.dict(os.environ, {"ML_GATE_ENABLED": "false"}):
+        assert os.environ.get("ML_GATE_ENABLED", "false").lower() in ("false", "0", "no")

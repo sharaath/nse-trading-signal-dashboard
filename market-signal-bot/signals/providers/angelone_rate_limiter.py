@@ -1,3 +1,4 @@
+import json
 import time
 import threading
 import logging
@@ -5,6 +6,8 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional
 
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError, IntegrityError
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -69,23 +72,66 @@ RUNTIME_TELEMETRY = RuntimeTelemetry()
 
 class SmartAPIRateLimiter:
     """
-    Central thread-safe sliding-window rate limiter for all Angel One SmartAPI
-    REST calls (default max 3 requests per second) with single retry on rate-limit responses.
+    Central thread-safe AND cross-process DB-backed sliding-window rate limiter for
+    all Angel One SmartAPI REST calls across api, worker, and bot processes
+    (default max 3 requests per second combined).
     """
 
-    def __init__(self, max_calls_per_sec: float = 3.0, window_seconds: float = 1.0):
+    def __init__(
+        self,
+        max_calls_per_sec: float = 3.0,
+        window_seconds: float = 1.0,
+        use_shared_db: bool = True,
+        session_factory: Optional[Callable[[], Any]] = None,
+        bucket_key: str = "angelone_global",
+    ):
         self._lock = threading.Lock()
         self.max_calls_per_sec = max_calls_per_sec
         self.window_seconds = window_seconds
+        self.use_shared_db = use_shared_db
+        self._session_factory = session_factory
+        self.bucket_key = bucket_key
         self._timestamps: Deque[float] = deque()
+        self._ensured_binds: set = set()
         self.total_calls: int = 0
         self.throttled_calls: int = 0
+
+    def _get_session_factory(self):
+        if self._session_factory is not None:
+            return self._session_factory
+        from db.database import SessionLocal
+        return SessionLocal
+
+    def _ensure_table(self, db_session):
+        bind = db_session.get_bind()
+        bind_id = id(bind)
+        if bind_id in self._ensured_binds:
+            return
+        from db.models import SmartAPIQuota
+        SmartAPIQuota.__table__.create(bind=bind, checkfirst=True)
+        self._ensured_binds.add(bind_id)
 
     def reset(self):
         with self._lock:
             self._timestamps.clear()
             self.total_calls = 0
             self.throttled_calls = 0
+        if self.use_shared_db:
+            try:
+                factory = self._get_session_factory()
+                db = factory()
+                try:
+                    self._ensure_table(db)
+                    from db.models import SmartAPIQuota
+                    row = db.query(SmartAPIQuota).filter(SmartAPIQuota.key == self.bucket_key).first()
+                    if row:
+                        row.recent_timestamps = "[]"
+                        row.updated_at_epoch = 0.0
+                        db.commit()
+                finally:
+                    db.close()
+            except Exception:
+                pass
 
     def _effective_limit(self) -> int:
         try:
@@ -95,16 +141,83 @@ class SmartAPIRateLimiter:
         except Exception:
             return max(1, int(self.max_calls_per_sec))
 
-    def wait_for_slot(self, max_calls_override: Optional[int] = None) -> float:
+    def _try_acquire_shared_db_slot(self, limit: int) -> Optional[float]:
         """
-        Blocks if the sliding 1s window is already at capacity until a slot frees up.
-        Returns total seconds slept (0.0 if no wait was required).
+        Attempts to atomically reserve 1 slot in the shared cross-process DB sliding window.
+        Returns:
+          - None if slot was acquired cleanly in DB
+          - float > 0 (seconds to sleep) if window is full or lock temporarily busy
+          - -1.0 if DB is unavailable and caller should fall back to local sliding window
         """
-        slept_total = 0.0
-        limit = max(1, int(max_calls_override)) if max_calls_override is not None else self._effective_limit()
+        if not self.use_shared_db:
+            return -1.0
 
+        try:
+            factory = self._get_session_factory()
+            db = factory()
+        except Exception:
+            return -1.0
+
+        try:
+            self._ensure_table(db)
+            from db.models import SmartAPIQuota
+
+            dialect = db.get_bind().dialect.name
+            if dialect == "sqlite":
+                db.execute(text("PRAGMA busy_timeout = 5000"))
+                db.execute(text("BEGIN IMMEDIATE"))
+                row = db.query(SmartAPIQuota).filter(SmartAPIQuota.key == self.bucket_key).first()
+            else:
+                row = db.query(SmartAPIQuota).filter(SmartAPIQuota.key == self.bucket_key).with_for_update().first()
+
+            if row is None:
+                row = SmartAPIQuota(key=self.bucket_key, recent_timestamps="[]", updated_at_epoch=0.0)
+                db.add(row)
+                db.flush()
+
+            now_epoch = time.time()
+            try:
+                ts_list = json.loads(row.recent_timestamps or "[]")
+                if not isinstance(ts_list, list):
+                    ts_list = []
+            except Exception:
+                ts_list = []
+
+            cutoff = now_epoch - self.window_seconds
+            active_ts = [float(t) for t in ts_list if float(t) > cutoff and float(t) <= now_epoch + 1.0]
+
+            if len(active_ts) < limit:
+                active_ts.append(now_epoch)
+                row.recent_timestamps = json.dumps(active_ts)
+                row.updated_at_epoch = now_epoch
+                db.commit()
+                return None
+
+            oldest = min(active_ts)
+            wait_secs = max(0.015, (oldest + self.window_seconds - now_epoch) + 0.015)
+            db.rollback()
+            return wait_secs
+        except (OperationalError, IntegrityError):
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return 0.05
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return -1.0
+        finally:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+    def _wait_local_slot(self, limit: int) -> float:
+        slept_local = 0.0
         while True:
-            wait_secs = 0.0
             with self._lock:
                 now = time.monotonic()
                 while self._timestamps and (now - self._timestamps[0]) >= self.window_seconds:
@@ -112,15 +225,41 @@ class SmartAPIRateLimiter:
 
                 if len(self._timestamps) < limit:
                     self._timestamps.append(now)
-                    self.total_calls += 1
-                    return slept_total
+                    return slept_local
 
                 oldest = self._timestamps[0]
                 wait_secs = max(0.01, (self.window_seconds - (now - oldest)) + 0.01)
                 self.throttled_calls += 1
 
             time.sleep(wait_secs)
-            slept_total += wait_secs
+            slept_local += wait_secs
+
+    def wait_for_slot(self, max_calls_override: Optional[int] = None) -> float:
+        """
+        Blocks until BOTH the cross-process DB sliding window AND intra-process window allow
+        the next SmartAPI request (<= 3 req/sec combined across worker, api, and bot).
+        """
+        slept_total = 0.0
+        limit = max(1, int(max_calls_override)) if max_calls_override is not None else self._effective_limit()
+
+        if self.use_shared_db:
+            while True:
+                wait_needed = self._try_acquire_shared_db_slot(limit)
+                if wait_needed is None:
+                    with self._lock:
+                        self.total_calls += 1
+                    return slept_total
+                if wait_needed < 0:
+                    break  # Fallback gracefully to local limiter
+                with self._lock:
+                    self.throttled_calls += 1
+                time.sleep(wait_needed)
+                slept_total += wait_needed
+
+        slept_local = self._wait_local_slot(limit)
+        with self._lock:
+            self.total_calls += 1
+        return slept_total + slept_local
 
     def _is_rate_limit_response(self, res: Any) -> bool:
         if isinstance(res, dict):
@@ -129,7 +268,7 @@ class SmartAPIRateLimiter:
         return False
 
     def call(self, func: Callable, *args, max_calls_override: Optional[int] = None, **kwargs) -> Any:
-        """Executes a SmartAPI REST method through the central rate limiter with single retry on rate-limit."""
+        """Executes a SmartAPI REST method through the shared rate limiter with single retry on rate-limit."""
         self.wait_for_slot(max_calls_override=max_calls_override)
         try:
             res = func(*args, **kwargs)
@@ -152,4 +291,4 @@ class SmartAPIRateLimiter:
             raise
 
 
-ANGEL_RATE_LIMITER = SmartAPIRateLimiter(max_calls_per_sec=3.0, window_seconds=1.0)
+ANGEL_RATE_LIMITER = SmartAPIRateLimiter(max_calls_per_sec=3.0, window_seconds=1.0, use_shared_db=True)

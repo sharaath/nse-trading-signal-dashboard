@@ -267,6 +267,15 @@ class ScanLog(Base):
     signal = Column(String)
     rejection_reason = Column(String, nullable=True)
 
+class SmartAPIQuota(Base):
+    """Cross-process shared sliding-window rate limiter state for SmartAPI (max 3 req/sec)."""
+    __tablename__ = "smartapi_rate_limit"
+
+    id = Column(Integer, primary_key=True, index=True)
+    key = Column(String, unique=True, index=True, default="angelone_global")
+    recent_timestamps = Column(String, default="[]")
+    updated_at_epoch = Column(Float, default=0.0)
+
 # Create tables and auto-migrate missing columns in startup
 def init_db():
     Base.metadata.create_all(bind=engine)
