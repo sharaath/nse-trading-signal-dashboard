@@ -24,7 +24,14 @@ from signals.engine import calculate_consensus_signal
 from signals.strike_selector import score_and_select_best_strike
 from paper_trading.engine import PaperTradingManager
 from worker.option_scanner import run_option_momentum_scan
-from signals.market_hours import is_market_open, is_market_hours, is_signal_allowed_hours, get_current_ist_time
+from signals.market_hours import (
+    is_market_open,
+    is_market_hours,
+    is_signal_allowed_hours,
+    get_current_ist_time,
+    resolve_execution_gate,
+)
+from config.system_settings import get_system_setting_str
 from signals.market_structure import MarketStructureMonitor
 
 import logging
@@ -795,6 +802,7 @@ def run_market_scan():
             indicators=analysis['indicators'],
             system_mode=system_mode,
             data_source=provider_src,
+            strategy_version=get_system_setting_str("strategy_version", "v3", db=db),
             
             # Decisions logs
             strategy_score=analysis.get('strategy_score', 0.0),
@@ -834,8 +842,22 @@ def run_market_scan():
         
         print(f"Analyzed {symbol} [{system_mode} - {provider_src}]: Spot={close_price:.2f} | Prev={prev_sig} -> Current={sig}")
         
-        # 3. Create Paper Trade ONLY after all re-evaluation, anti-chase, and risk filters pass
+        # 3. Create Paper Trade ONLY after all re-evaluation, anti-chase, market-hours, and live-data guards pass
         if sig in ["BUY", "SELL"] and sig != prev_sig and reval_passed:
+            raw_src_lower = str(provider_src or "").lower()
+            if any(x in raw_src_lower for x in ("simulated", "synthetic", "fallback", "unavailable", "offline")):
+                logger.info(f"Skipping PaperTrade creation for non-live data source ({provider_src}) on {symbol}.")
+                continue
+
+            mkt_allowed, effective_src, gate_reason = resolve_execution_gate(
+                explicit_test_flag=False,
+                data_source=provider_src,
+                now_ist=ist_now
+            )
+            if not mkt_allowed:
+                logger.info(f"Skipping PaperTrade creation outside market hours ({gate_reason}) for {symbol}.")
+                continue
+
             opt_contract = analysis.get('option_contract', 'N/A')
             opt_entry = float(analysis.get('option_entry', 0.0))
             opt_sl = float(analysis.get('option_sl', 0.0))
@@ -909,7 +931,8 @@ def run_market_scan():
                 trade_quality_score=analysis['trade_quality_score'],
                 reason=analysis['reason'],
                 system_mode=system_mode,
-                data_source=provider_src,
+                data_source=effective_src,
+                strategy_version=get_system_setting_str("strategy_version", "v3", db=db),
                 
                 # Detailed execution metrics
                 signal_price=sig_price,

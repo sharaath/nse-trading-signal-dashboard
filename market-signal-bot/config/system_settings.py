@@ -21,6 +21,25 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "high_conviction_min_score": "82.0",
     "min_option_alert_rr": "2.0",
 
+    # Phase 3: Better Signals, Sanity Checks & Strategy Version
+    "strategy_version": "v3",
+    "score_gate_enabled": "false",
+    "max_premium": "600.0",
+    "tick_min_valid_price": "0.05",
+    "tick_max_pct_jump": "50.0",
+    "tick_jump_window_seconds": "10.0",
+    "option_sl_atr_multiplier": "1.8",
+    "option_sl_max_cap_pct": "12.0",
+    "spot_trend_confirmation_enabled": "true",
+    "spot_short_ema_period": "9",
+    "dte_warn_threshold": "1",
+    "skip_expiry_day": "false",
+    "skip_day_before_expiry": "false",
+    "max_spread_pct": "2.0",
+    "min_option_oi": "10000",
+    "iv_warn_multiplier": "1.3",
+    "adx_strong_trend_threshold": "25.0",
+
     # Risk & Session limits
     "max_daily_loss": "5000",
     "max_daily_trades": "3",
@@ -112,6 +131,12 @@ def get_system_setting_str(key: str, default: str, db=None) -> str:
     if raw is None:
         return default
     return str(raw)
+
+def get_system_setting_bool(key: str, default: bool, db=None) -> bool:
+    raw = get_system_setting(key, default=None, db=db)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in ("true", "1", "yes", "on")
 
 def seed_default_settings(db):
     """Seeds missing default settings into the system_settings table."""

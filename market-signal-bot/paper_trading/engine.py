@@ -10,13 +10,16 @@ from signals.option_trades import append_status_banner_to_alert
 from worker.option_scanner import send_telegram_alert, edit_telegram_alert
 from signals.providers import get_data_provider
 from signals.market_hours import get_current_utc_time, IST
-from config.system_settings import get_system_setting_int
+from signals.price_sanity import TickSanityChecker
+from signals.engine import calculate_wilder_atr
+from config.system_settings import get_system_setting_int, get_system_setting_float
 
 logger = logging.getLogger(__name__)
 
 class PaperTradingManager:
     def __init__(self):
         self._chain_provider = None
+        self.sanity_checker = TickSanityChecker()
 
     @property
     def chain_provider(self):
@@ -139,6 +142,20 @@ class PaperTradingManager:
                         curr_ltp = contract["ce_ltp"] if opt_type == "CE" else contract["pe_ltp"]
                         break
 
+                if curr_ltp <= 0.05:
+                    logger.warning(f"Skipping bad tick for PENDING {p_trade.option_contract}: price={curr_ltp}")
+                    continue
+
+                if p_trade.option_contract not in self.sanity_checker._last_valid and (p_trade.current_price or 0) > 0:
+                    self.sanity_checker.seed(p_trade.option_contract, float(p_trade.current_price), p_trade.entry_time)
+
+                tick_ok, tick_reason = self.sanity_checker.validate_tick(
+                    p_trade.option_contract, curr_ltp, now_utc=now_u, db=db
+                )
+                if not tick_ok:
+                    logger.warning(f"Rejected pending-limit tick for {p_trade.option_contract}: {tick_reason}")
+                    continue
+
                 transition = self.evaluate_pending_limit_trade(db, p_trade, curr_ltp, now_u)
                 if transition == "EXPIRED":
                     fallback = f"⌛ *PLAN B LIMIT EXPIRED*\n\nContract: `{p_trade.option_contract}`\nLimit: ₹{p_trade.entry_price:,.2f} (not filled within timeout)"
@@ -163,7 +180,8 @@ class PaperTradingManager:
                 if spot_df.empty:
                     continue
                 spot_price = float(spot_df.iloc[-1]["Close"])
-                atr = float(spot_df["Close"].rolling(14).std().iloc[-1]) if len(spot_df) >= 14 else spot_price * 0.005
+                atr_series = calculate_wilder_atr(spot_df, period=14)
+                atr = float(atr_series.iloc[-1]) if not atr_series.empty else spot_price * 0.005
 
                 # 2. Fetch live option chain & contract price
                 sym_clean = "NIFTY" if "NIFTY" in trade.symbol.upper() else ("BANKNIFTY" if "BANK" in trade.symbol.upper() else trade.symbol)
@@ -191,6 +209,19 @@ class PaperTradingManager:
                     exit_bid = option_ltp - 0.5
 
                 now_utc = get_current_utc_time()
+                if trade.option_contract not in self.sanity_checker._last_valid and (trade.current_price or trade.entry_price):
+                    self.sanity_checker.seed(
+                        trade.option_contract,
+                        float(trade.current_price or trade.entry_price),
+                        trade.entry_time
+                    )
+                tick_ok, tick_reason = self.sanity_checker.validate_tick(
+                    trade.option_contract, option_ltp, now_utc=now_utc, db=db
+                )
+                if not tick_ok:
+                    logger.warning(f"Rejected bad exit tick for active trade {trade.id} ({trade.option_contract}): {tick_reason}")
+                    continue
+
                 events = self.process_tick_exit_logic(
                     trade=trade,
                     option_ltp=option_ltp,
@@ -297,6 +328,9 @@ class PaperTradingManager:
             return "EXPIRED"
 
         if curr_ltp > 0:
+            min_valid = get_system_setting_float("tick_min_valid_price", 0.05, db=db)
+            if curr_ltp <= min_valid:
+                return None
             p_trade.current_price = curr_ltp
             limit_p = p_trade.pending_limit_price or p_trade.entry_price
 
@@ -365,6 +399,11 @@ class PaperTradingManager:
         """
         events = []
         if trade.status != "ACTIVE" or trade.qty <= 0:
+            return events
+
+        min_valid = get_system_setting_float("tick_min_valid_price", 0.05)
+        if option_ltp is None or float(option_ltp) <= min_valid:
+            logger.warning(f"Ignoring bad tick price {option_ltp} <= {min_valid} for {trade.option_contract}; never exiting on bad tick.")
             return events
 
         high_val = option_high if option_high is not None else option_ltp
@@ -441,9 +480,15 @@ class PaperTradingManager:
         # If candle touches both SL and Target within the same bar, SL is executed first.
         if low_val <= trade.stop_loss:
             reason = "TRAILED_SL_EXIT" if trade.partial_exit_1 else "SL_EXIT"
+            orig_sl = float(trade.stop_loss or 0.0)
+            risk_pts = trade.risk_points if getattr(trade, "risk_points", 0) and trade.risk_points > 0 else max(
+                0.5, abs((trade.entry_price or 0.0) - (trade.trailing_stop or orig_sl))
+            )
             if not trade.partial_exit_1:
                 trade.outcome_status = "SL_HIT"
-            _execute_slice(trade.stop_loss, trade.qty, reason)
+            exit_evt = _execute_slice(trade.stop_loss, trade.qty, reason)
+            fill_p = float(exit_evt.get("fill_price", orig_sl))
+            trade.slippage_r = round((fill_p - orig_sl) / risk_pts, 4) if risk_pts > 0 else 0.0
             _finalize_close(reason, trade.stop_loss)
             return events
 

@@ -11,12 +11,24 @@ from sqlalchemy.orm import Session
 from db.database import SessionLocal
 from db.models import OptionMomentumHistory, PaperTrade, AlertCooldownState, DailyAlertQuota
 from db.instruments import get_lot_size
-from config.system_settings import get_system_setting_float, get_system_setting_int
+from config.system_settings import (
+    get_system_setting_float,
+    get_system_setting_int,
+    get_system_setting_bool,
+    get_system_setting_str,
+)
 from signals.option_chain_provider import NSEOptionChainProvider
 from signals.option_momentum import OptionMomentumDetector
 from signals.option_trades import format_trade_plan_telegram_alert, append_status_banner_to_alert, TradePlan
-from signals.market_hours import is_market_open, is_signal_allowed_hours, get_current_ist_time, get_current_utc_time
+from signals.market_hours import (
+    is_market_open,
+    is_signal_allowed_hours,
+    get_current_ist_time,
+    get_current_utc_time,
+    resolve_execution_gate,
+)
 from signals.providers import get_data_provider
+from signals.engine import calculate_adx
 from signals.ict_smc import detect_liquidity_levels, check_liquidity_sweep, detect_swings, detect_mss_choch
 
 from signals.htf_alignment import calculate_htf_alignment
@@ -28,14 +40,17 @@ chain_provider = NSEOptionChainProvider()
 momentum_detector = OptionMomentumDetector(min_pct_change=4.0, strikes_around_atm=3)
 IST = ZoneInfo("Asia/Kolkata")
 
-def check_spot_structural_confluence(symbol: str, option_type: str, spot_price: float) -> Tuple[bool, str]:
+def check_spot_structural_confluence(symbol: str, option_type: str, spot_price: float, db: Optional[Session] = None) -> Tuple[bool, str]:
     """
     Validates that the underlying spot index confirms active ICT/SMC market structure
-    AND Higher Timeframe (15M 20 EMA & Daily VWAP) alignment:
-    - CE (Bullish): Spot > 15M 20 EMA AND Spot > VWAP + Bullish Sweep/MSS.
-    - PE (Bearish): Spot < 15M 20 EMA AND Spot < VWAP + Bearish Sweep/MSS.
-    Blocks signals if market structure or HTF trend is contradictory.
+    AND Spot Trend Confirmation (short EMA & Daily-reset VWAP alignment):
+    - CE (Bullish): Spot > short EMA AND Spot > Daily VWAP + Bullish Sweep/MSS.
+    - PE (Bearish): Spot < short EMA AND Spot < Daily VWAP + Bearish Sweep/MSS.
+    Blocks signals if market structure or spot trend is contradictory.
     """
+    if not get_system_setting_bool("spot_trend_confirmation_enabled", True, db=db):
+        return True, "Spot trend confirmation disabled by config"
+
     if os.environ.get("SPOT_CONFLUENCE_REQUIRED", "true").lower() != "true":
         return True, "Spot confluence check disabled by config"
 
@@ -49,8 +64,15 @@ def check_spot_structural_confluence(symbol: str, option_type: str, spot_price: 
         day_open = float(spot_df.iloc[0]["Open"])
         curr_spot = float(spot_df.iloc[-1]["Close"]) if spot_price <= 0 else spot_price
 
-        # 1. Higher-Timeframe Trend Alignment (15M 20 EMA & Session VWAP)
-        htf_ok, htf_msg, htf_metrics = calculate_htf_alignment(spot_df, curr_spot, option_type)
+        futures_df = None
+        if "Volume" not in spot_df.columns or spot_df["Volume"].sum() <= 0:
+            if hasattr(provider, "get_near_month_futures_history"):
+                futures_df = provider.get_near_month_futures_history(spot_ticker)
+
+        # 1. Spot Trend Alignment (Short EMA & Daily VWAP resetting at 09:15 IST)
+        htf_ok, htf_msg, htf_metrics = calculate_htf_alignment(
+            spot_df, curr_spot, option_type, futures_df=futures_df, db=db
+        )
         if not htf_ok:
             return False, htf_msg
 
@@ -326,15 +348,35 @@ def create_dual_paper_trades_for_alert(
     history_entry: OptionMomentumHistory,
     trade_plan: TradePlan,
     current_ltp: float,
-    data_source: str = "live"
+    data_source: str = "live",
+    explicit_test_flag: bool = False
 ) -> Tuple[Optional[PaperTrade], Optional[PaperTrade]]:
     """
     Creates BOTH a Plan A (Market + configurable slippage) and Plan B (Pending Limit)
     PaperTrade linked by alert_id = history_entry.id so fill rates and performance can be compared fairly.
+    Enforces strict guards:
+    - NEVER creates PaperTrades from simulated/synthetic data.
+    - Blocks creation outside market hours (09:15-15:30 IST Mon-Fri) unless an explicit test flag
+      is set (in which case created rows are tagged data_source = 'test').
     """
+    if str(data_source or "").lower() in ("simulated", "synthetic", "fallback", "offline"):
+        logger.info(f"Blocking PaperTrade creation for non-live/simulated alert: {history_entry.contract} ({data_source})")
+        return None, None
+
+    allowed_exec, resolved_source, gate_reason = resolve_execution_gate(
+        explicit_test_flag=explicit_test_flag,
+        data_source=data_source
+    )
+    if not allowed_exec:
+        logger.info(f"Blocking PaperTrade creation outside market hours ({gate_reason}): {history_entry.contract}")
+        return None, None
+
     sym_code = "^NSEI" if history_entry.symbol == "NIFTY" else ("^NSEBANK" if history_entry.symbol == "BANKNIFTY" else history_entry.symbol)
     dir_code = "BUY_CALL" if history_entry.option_type == "CE" else "BUY_PUT"
     now_utc = get_current_utc_time()
+    strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
+    ext_pct = getattr(trade_plan, "extension_pct", None)
+    ext_atr = getattr(trade_plan, "extension_atr", None)
 
     # 1. Create PLAN_A trade with configurable slippage (default 0.5% of LTP)
     plan_a_trade = None
@@ -383,7 +425,10 @@ def create_dual_paper_trades_for_alert(
             trade_quality_score=trade_plan.score,
             reason=trade_plan.rationale,
             system_mode="PAPER",
-            data_source=data_source,
+            data_source=resolved_source,
+            extension_pct=ext_pct,
+            extension_atr=ext_atr,
+            strategy_version=strategy_ver,
             max_holding_time_minutes=25,
             entry_time=now_utc
         )
@@ -430,7 +475,10 @@ def create_dual_paper_trades_for_alert(
                 trade_quality_score=trade_plan.score,
                 reason=trade_plan.rationale,
                 system_mode="PAPER",
-                data_source=data_source,
+                data_source=resolved_source,
+                extension_pct=ext_pct,
+                extension_atr=ext_atr,
+                strategy_version=strategy_ver,
                 max_holding_time_minutes=timeout_mins,
                 entry_time=now_utc
             )
@@ -443,12 +491,22 @@ def create_dual_paper_trades_for_alert(
         db.refresh(plan_b_trade)
     return plan_a_trade, plan_b_trade
 
-def run_option_momentum_scan():
+def run_option_momentum_scan(explicit_test_flag: bool = False):
     ist_now = get_current_ist_time()
     utc_now = ist_now.astimezone(timezone.utc)
 
+    # Hard Market-Hours Gate (09:15-15:30 IST Mon-Fri), unless explicit test override -> data_source='test'
+    mkt_allowed, gate_data_source, gate_reason = resolve_execution_gate(
+        explicit_test_flag=explicit_test_flag,
+        data_source="live",
+        now_ist=ist_now
+    )
+    if not mkt_allowed:
+        logger.info(f"Option scan blocked ({gate_reason}). Alerts and paper trades require 09:15-15:30 IST.")
+        return
+
     # Enforce strict signal execution window: 09:30 AM to 02:30 PM (14:30) IST
-    if not is_signal_allowed_hours():
+    if not is_signal_allowed_hours(as_of=ist_now, check_force=explicit_test_flag or (gate_data_source == "test")):
         if ist_now.weekday() >= 5:
             logger.info(f"Weekend ({ist_now.strftime('%A')}). Option momentum scan skipped.")
         elif ist_now.hour * 60 + ist_now.minute < (9 * 60 + 30):
@@ -459,15 +517,31 @@ def run_option_momentum_scan():
             logger.info(f"Outside active signal window ({ist_now.strftime('%H:%M:%S IST')}). Option scan skipped.")
         return
 
-    logger.info(f"Executing fast-option trade scan at {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')}...")
+    logger.info(f"Executing fast-option trade scan at {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')} [gate={gate_data_source}]...")
     db = SessionLocal()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
 
     symbols_to_scan = ["NIFTY", "BANKNIFTY"]
+    data_provider = get_data_provider()
+    strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
 
     try:
         for symbol in symbols_to_scan:
             chain = chain_provider.fetch_option_chain(symbol)
+            raw_source = str(chain.get("data_source", "live")).lower()
+            if raw_source in ("simulated", "synthetic", "fallback", "offline"):
+                logger.info(f"Skipping simulated/synthetic option chain for {symbol} (never create paper trades or alerts from simulated data).")
+                continue
+
+            spot_ticker = "^NSEI" if symbol == "NIFTY" else "^NSEBANK"
+            try:
+                spot_df = data_provider.get_history(spot_ticker)
+                if spot_df is not None and not spot_df.empty:
+                    chain["_spot_df"] = spot_df
+                    chain["_spot_adx"] = calculate_adx(spot_df, period=14)
+            except Exception:
+                pass
+
             # 1. Detect fast 1-minute momentum spikes using DB snapshots
             alerts = momentum_detector.detect_momentum(chain, symbol, db=db)
 
@@ -478,13 +552,22 @@ def run_option_momentum_scan():
             for alert in all_alerts:
                 contract_key = alert["contract"]
                 current_price = alert["new_premium"]
+                raw_alert_source = str(alert.get("data_source", raw_source)).lower()
+                if raw_alert_source in ("simulated", "synthetic", "fallback", "offline"):
+                    logger.info(f"Skipping non-live simulated signal for {contract_key}.")
+                    continue
 
-                # High-Conviction A+ Setup Filter (thresholds read from config/system_settings)
+                # Tag off-hours explicit-test runs strictly as data_source='test'
+                effective_data_source = "test" if gate_data_source == "test" else raw_alert_source
+
+                # High-Conviction Setup Filter: score gate OFF by default (log score only), R:R gate active
+                score_gate_on = get_system_setting_bool("score_gate_enabled", False, db=db)
                 min_score = get_system_setting_float("high_conviction_min_score", HIGH_CONVICTION_MIN_SCORE, db=db)
                 min_rr = get_system_setting_float("min_option_alert_rr", MIN_RISK_REWARD_RATIO, db=db)
                 trade_score = alert.get("trade_score", 0.0)
                 rr_val = alert.get("risk_reward", 0.0)
-                if trade_score < min_score:
+                if score_gate_on and trade_score < min_score:
+                    logger.info(f"Skipping {contract_key}: score gate enabled ({trade_score:.1f} < {min_score:.1f})")
                     continue
                 if rr_val < min_rr:
                     continue
@@ -500,9 +583,9 @@ def run_option_momentum_scan():
                 if is_recent_duplicate(contract_key, current_price, db=db):
                     continue
 
-                # Enforce Spot Structural Confluence (ICT/SMC Sweep or MSS alignment)
+                # Enforce Spot Structural Confluence & Spot Trend Confirmation (spot > VWAP & short EMA for CE; opposite for PE)
                 has_confluence, conf_reason = check_spot_structural_confluence(
-                    alert["symbol"], alert["option_type"], alert.get("spot_price", 0.0)
+                    alert["symbol"], alert["option_type"], alert.get("spot_price", 0.0), db=db
                 )
                 if not has_confluence:
                     logger.info(f"Skipping {contract_key}: Spot structural confluence failed -> {conf_reason}")
@@ -516,6 +599,53 @@ def run_option_momentum_scan():
                 if not oi_ok:
                     logger.info(f"Skipping {contract_key}: Smart money OI filter failed -> {oi_reason}")
                     continue
+
+                # Re-enrich TradePlan with option 1m candles + confirmed spot trend alignment when available
+                trade_plan: Optional[TradePlan] = alert.get("trade_plan")
+                if hasattr(data_provider, "get_contract_candles") and alert.get("symboltoken"):
+                    opt_df_1m = data_provider.get_contract_candles("NFO", str(alert["symboltoken"]), interval="1m")
+                    if opt_df_1m is not None and not opt_df_1m.empty and len(opt_df_1m) >= 3:
+                        trade_plan = momentum_detector.trade_predictor.generate_trade_plan(
+                            contract_name=contract_key,
+                            current_ltp=current_price,
+                            old_ltp=float(alert.get("old_premium", current_price)),
+                            one_min_pct_change=float(alert.get("pct_change", 0.0)),
+                            day_pct_change=float(alert.get("day_pct_change") or alert.get("pct_change", 0.0)),
+                            oi_change=int(alert.get("oi_change", 0)),
+                            volume=int(alert.get("interval_volume", 0) or alert.get("volume", 0)),
+                            spot_price=float(alert.get("spot_price", 0.0)),
+                            atm_strike=int(alert.get("strike", 24000)),
+                            db=db,
+                            option_candles=opt_df_1m,
+                            dte=alert.get("dte"),
+                            dte_warning=alert.get("dte_warning"),
+                            iv=alert.get("iv"),
+                            iv_warning=alert.get("iv_warning"),
+                            spot_df=chain.get("_spot_df"),
+                            spot_trend_aligned=True,
+                            spot_adx=chain.get("_spot_adx"),
+                        )
+                elif trade_plan is not None and chain.get("_spot_adx") is not None:
+                    # Ensure trend_aligned=True + spot ADX adaptive mode reflected even without 1m option candles
+                    trade_plan = momentum_detector.trade_predictor.generate_trade_plan(
+                        contract_name=contract_key,
+                        current_ltp=current_price,
+                        old_ltp=float(alert.get("old_premium", current_price)),
+                        one_min_pct_change=float(alert.get("pct_change", 0.0)),
+                        day_pct_change=float(alert.get("day_pct_change") or alert.get("pct_change", 0.0)),
+                        oi_change=int(alert.get("oi_change", 0)),
+                        volume=int(alert.get("interval_volume", 0) or alert.get("volume", 0)),
+                        spot_price=float(alert.get("spot_price", 0.0)),
+                        atm_strike=int(alert.get("strike", 24000)),
+                        db=db,
+                        dte=alert.get("dte"),
+                        dte_warning=alert.get("dte_warning"),
+                        iv=alert.get("iv"),
+                        iv_warning=alert.get("iv_warning"),
+                        spot_df=chain.get("_spot_df"),
+                        spot_trend_aligned=True,
+                        spot_adx=chain.get("_spot_adx"),
+                    )
 
                 # Update any previous open Telegram alert for the same contract before sending the new one
                 prior_alerts = db.query(OptionMomentumHistory).filter(
@@ -536,10 +666,9 @@ def run_option_momentum_scan():
                             fallback_reply=f"🔄 New alert issued for `{alert['contract']}` @ ₹{current_price:,.2f}."
                         )
 
-                trade_plan: Optional[TradePlan] = alert.get("trade_plan")
-                setup_type_val = alert.get("setup_type") or (trade_plan.setup_name if trade_plan else "MOMENTUM_BREAKOUT_SURGE")
+                setup_type_val = (trade_plan.setup_name if trade_plan else None) or alert.get("setup_type") or "MOMENTUM_BREAKOUT_SURGE"
 
-                # Save entry in DB with timezone-aware UTC and 1m / day change separated
+                # Save entry in DB with timezone-aware UTC and Phase 3 metadata
                 history_entry = OptionMomentumHistory(
                     symbol=alert["symbol"],
                     strike=alert["strike"],
@@ -554,16 +683,24 @@ def run_option_momentum_scan():
                     interval_volume=alert.get("interval_volume", 0),
                     volume_unit=alert.get("volume_unit", "contracts"),
                     spot_price=alert["spot_price"],
-                    data_source=alert.get("data_source", "live"),
+                    data_source=effective_data_source,
                     setup_type=setup_type_val,
                     status="FILLED" if (trade_plan and trade_plan.plan_b is None) else "PENDING",
+                    strategy_version=strategy_ver,
+                    dte=alert.get("dte"),
+                    spread_pct=alert.get("spread_pct"),
+                    open_interest=alert.get("open_interest"),
+                    iv=alert.get("iv"),
+                    pullback_mode=trade_plan.pullback_mode if trade_plan else alert.get("pullback_mode"),
+                    extension_pct=trade_plan.extension_pct if trade_plan else alert.get("extension_pct"),
+                    extension_atr=trade_plan.extension_atr if trade_plan else alert.get("extension_atr"),
                     timestamp=get_current_utc_time()
                 )
                 db.add(history_entry)
                 db.commit()
                 db.refresh(history_entry)
 
-                # Create BOTH Plan A (market + slippage) and Plan B (pending limit) PaperTrades linked by alert_id
+                # Create BOTH Plan A and Plan B PaperTrades linked by alert_id (only for live or explicit test override)
                 plan_a_trade = None
                 plan_b_trade = None
                 if trade_plan:
@@ -572,14 +709,15 @@ def run_option_momentum_scan():
                         history_entry=history_entry,
                         trade_plan=trade_plan,
                         current_ltp=current_price,
-                        data_source=alert.get("data_source", "live")
+                        data_source=effective_data_source,
+                        explicit_test_flag=explicit_test_flag or (gate_data_source == "test")
                     )
 
-                logger.info(f"OPTION TRADE SIGNAL ({alert.get('data_source')}): {alert['contract']} | Setup: {setup_type_val} | Price: ₹{current_price:.2f}")
+                logger.info(f"OPTION TRADE SIGNAL ({effective_data_source} | {strategy_ver}): {alert['contract']} | Setup: {setup_type_val} | Price: ₹{current_price:.2f}")
 
-                # Dispatch Telegram alert ONLY for authentic live market data sources
-                if alert.get("data_source") != "live":
-                    logger.info(f"Skipping non-live option signal ({alert.get('data_source')}). Live predictions only.")
+                # Dispatch Telegram alert ONLY for live market hours (never send Telegram spam on simulated/test runs)
+                if effective_data_source != "live":
+                    logger.info(f"Skipping Telegram dispatch for non-live option signal ({effective_data_source}).")
                     continue
 
                 if chat_id and trade_plan:

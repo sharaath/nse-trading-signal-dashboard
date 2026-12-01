@@ -55,6 +55,43 @@ def is_market_hours() -> bool:
     """
     return is_market_open(check_force=False)
 
+def is_explicit_test_override() -> bool:
+    """Returns True when an explicit test override flag permits off-hours execution."""
+    return (
+        os.environ.get("ALLOW_OUTSIDE_MARKET_HOURS", "false").lower() in ("true", "1", "yes")
+        or os.environ.get("FORCE_SCAN", "false").lower() in ("true", "1", "yes")
+    )
+
+def resolve_execution_gate(
+    explicit_test_flag: bool = False,
+    data_source: str = "live",
+    now_ist: Optional[datetime] = None
+) -> tuple[bool, str, str]:
+    """
+    Enforces market-hours execution rules:
+    - During 09:15-15:30 IST Mon-Fri: allows execution with original data_source.
+    - Outside market hours: blocks unless an explicit test flag is set;
+      when test override is set outside market hours, tags data_source = 'test'.
+    Returns: (allowed, resolved_data_source, reason)
+    """
+    ref_ist = (
+        now_ist if (now_ist and now_ist.tzinfo and str(now_ist.tzinfo) == "Asia/Kolkata")
+        else (now_ist.astimezone(IST) if now_ist else get_current_ist_time())
+    )
+    in_hours = (
+        ref_ist.weekday() < 5
+        and (ref_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+             <= ref_ist
+             <= ref_ist.replace(hour=15, minute=30, second=0, microsecond=0))
+    )
+    if in_hours:
+        return True, data_source, "IN_MARKET_HOURS"
+
+    if explicit_test_flag or is_explicit_test_override():
+        return True, "test", "OUTSIDE_MARKET_HOURS_TEST_OVERRIDE"
+
+    return False, data_source, f"OUTSIDE_MARKET_HOURS ({ref_ist.strftime('%Y-%m-%d %H:%M IST')})"
+
 def is_signal_allowed_hours(as_of: Optional[datetime] = None, check_force: bool = True, skip_midday_chop: bool = True) -> bool:
     """
     High-Probability Volatility Windows:

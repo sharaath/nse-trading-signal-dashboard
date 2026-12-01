@@ -58,6 +58,7 @@ class SignalHistory(Base):
     total_transaction_cost = Column(Float, default=0.0)
     gross_pnl = Column(Float, default=0.0)
     net_pnl = Column(Float, default=0.0)
+    strategy_version = Column(String, default="v3")
     
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -100,6 +101,14 @@ class OptionMomentumHistory(Base):
     telegram_chat_id = Column(String, nullable=True)
     telegram_message_id = Column(Integer, nullable=True)
     telegram_message_text = Column(String, nullable=True)
+    strategy_version = Column(String, default="v3")
+    dte = Column(Integer, nullable=True)
+    spread_pct = Column(Float, nullable=True)
+    open_interest = Column(Integer, nullable=True)
+    iv = Column(Float, nullable=True)
+    pullback_mode = Column(String, nullable=True)
+    extension_pct = Column(Float, nullable=True)
+    extension_atr = Column(Float, nullable=True)
     audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -188,7 +197,11 @@ class PaperTrade(Base):
     mfe = Column(Float, default=0.0)  # Maximum Favorable Excursion
     mae = Column(Float, default=0.0)  # Maximum Adverse Excursion
     max_holding_time_minutes = Column(Integer, default=25)
-    audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, PHANTOM_LIMIT_FILL
+    slippage_r = Column(Float, default=0.0)
+    extension_pct = Column(Float, nullable=True)
+    extension_atr = Column(Float, nullable=True)
+    strategy_version = Column(String, default="v3")
+    audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, PHANTOM_LIMIT_FILL, SIMULATED_DATA, OFF_HOURS_TEST, BAD_TICK_EXIT
 
     entry_time = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     exit_time = Column(DateTime(timezone=True), nullable=True)

@@ -1046,11 +1046,37 @@ def health(db: Session = Depends(get_db)):
         "system_mode": system_mode
     }
 
-def _compute_plan_comparison(db: Session) -> Dict[str, Any]:
+def _is_trade_excluded(t: PaperTrade, include_simulated: bool = False, strategy_version: Optional[str] = None) -> bool:
+    """
+    Filters PaperTrade rows for analytics:
+    - Always excludes phantom limit fills, off-hours test rows, and bad near-zero tick exits.
+    - Excludes simulated/synthetic/test rows by default unless include_simulated=True.
+    - Optionally filters by strategy_version (e.g., 'v3').
+    """
+    flag = t.audit_flag or ""
+    if any(bad in flag for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT")):
+        return True
+    src = (t.data_source or "").lower()
+    if src == "test":
+        return True
+    if not include_simulated:
+        if src in ("simulated", "synthetic", "fallback", "offline") or "SIMULATED_DATA" in flag:
+            return True
+    if strategy_version is not None:
+        if (getattr(t, "strategy_version", None) or "") != strategy_version:
+            return True
+    return False
+
+
+def _compute_plan_comparison(
+    db: Session,
+    include_simulated: bool = False,
+    strategy_version: Optional[str] = None
+) -> Dict[str, Any]:
     """Computes fill rate, missed-move rate, win rate, and average R per plan type (PLAN_A vs PLAN_B)."""
     all_trades = [
         t for t in db.query(PaperTrade).all()
-        if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
+        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
     ]
     comparison: Dict[str, Any] = {}
     for plan_key in ["PLAN_A", "PLAN_B"]:
@@ -1084,14 +1110,18 @@ def _compute_plan_comparison(db: Session) -> Dict[str, Any]:
     return comparison
 
 @app.get("/analytics/performance")
-def get_analytics_performance(db: Session = Depends(get_db)):
-    """Calculates Gross vs Net metrics from Trade Journal logs (excluding flagged phantom fills)."""
+def get_analytics_performance(
+    db: Session = Depends(get_db),
+    include_simulated: bool = False,
+    strategy_version: Optional[str] = None
+):
+    """Calculates Gross vs Net metrics from Trade Journal logs (live-only by default; toggle include_simulated=true)."""
     trades = [
         t for t in db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
-        if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
+        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
     ]
     total_signals = db.query(SignalHistory).count()
-    plan_comparison = _compute_plan_comparison(db)
+    plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version)
     
     if not trades:
         total_no_trades = db.query(SignalHistory).filter(SignalHistory.signal == "HOLD").count()
@@ -1262,13 +1292,17 @@ def get_analytics_performance(db: Session = Depends(get_db)):
 
 
 @app.get("/analytics/breakdown")
-def get_analytics_breakdown(db: Session = Depends(get_db)):
-    """Provides strategy setup, signal score quality and time-of-day analytics breakdowns (excluding flagged phantom fills)."""
+def get_analytics_breakdown(
+    db: Session = Depends(get_db),
+    include_simulated: bool = False,
+    strategy_version: Optional[str] = None
+):
+    """Provides strategy setup, signal score quality and time-of-day analytics breakdowns (live-only by default)."""
     trades = [
         t for t in db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
-        if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
+        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
     ]
-    plan_comparison = _compute_plan_comparison(db)
+    plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version)
     if not trades:
         return {"setups": {}, "setup_types": {}, "plan_comparison": plan_comparison, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
 
@@ -1383,10 +1417,14 @@ def get_analytics_breakdown(db: Session = Depends(get_db)):
     }
 
 @app.get("/analytics/report")
-def get_analytics_report(db: Session = Depends(get_db)):
+def get_analytics_report(
+    db: Session = Depends(get_db),
+    include_simulated: bool = False,
+    strategy_version: Optional[str] = None
+):
     """Generates an automated markdown report summarizing paper-trading session metrics."""
-    perf = get_analytics_performance(db)
-    breakdown = get_analytics_breakdown(db)
+    perf = get_analytics_performance(db, include_simulated=include_simulated, strategy_version=strategy_version)
+    breakdown = get_analytics_breakdown(db, include_simulated=include_simulated, strategy_version=strategy_version)
     
     rep = (
         f"# Automated Paper-Trading Validation Report\n"

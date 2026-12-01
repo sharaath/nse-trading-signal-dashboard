@@ -7,8 +7,14 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from db.instruments import get_lot_size
-from config.system_settings import get_system_setting, get_system_setting_int, get_system_setting_str
+from config.system_settings import (
+    get_system_setting,
+    get_system_setting_float,
+    get_system_setting_int,
+    get_system_setting_str,
+)
 from signals.market_hours import get_current_utc_time, IST
+from signals.engine import calculate_wilder_atr, calculate_daily_vwap, calculate_adx
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +84,79 @@ class TradePlan(BaseModel):
     plan_a: ExecutionPlan
     plan_b: Optional[ExecutionPlan] = None
     score: float = 85.0
+    dte: Optional[int] = None
+    dte_warning: Optional[str] = None
+    iv: Optional[float] = None
+    iv_warning: Optional[str] = None
+    pullback_mode: str = "STANDARD_38_50"
+    extension_pct: Optional[float] = None
+    extension_atr: Optional[float] = None
+    strategy_version: str = "v3"
     detected_time_utc: datetime = Field(default_factory=get_current_utc_time)
+
+
+def calculate_option_candle_sl(
+    entry_price: float,
+    option_candles: pd.DataFrame,
+    k: float = 1.8,
+    max_cap_pct: float = 12.0
+) -> Tuple[float, float, float]:
+    """
+    Computes option-candle structural + ATR Stop Loss:
+      SL distance = max(k * ATR_14(option 1m candles), entry - last swing low)
+      capped at max_cap_pct% of option entry premium.
+    Returns (stop_loss_price, sl_distance_points, option_atr_14).
+    """
+    atr_series = calculate_wilder_atr(option_candles, period=14)
+    opt_atr = float(atr_series.iloc[-1]) if not atr_series.empty and not pd.isna(atr_series.iloc[-1]) else max(1.0, entry_price * 0.03)
+    opt_atr = max(0.5, opt_atr)
+
+    lows = option_candles["Low"].astype(float).values
+    swing_lows: List[float] = []
+    for i in range(1, max(1, len(lows) - 1)):
+        if lows[i] <= lows[i - 1] and lows[i] <= lows[i + 1]:
+            swing_lows.append(float(lows[i]))
+    if swing_lows:
+        last_swing_low = swing_lows[-1]
+    elif len(lows) >= 2:
+        last_swing_low = float(np.min(lows[-5:-1]))
+    else:
+        last_swing_low = float(lows[-1])
+
+    swing_dist = max(0.0, entry_price - last_swing_low)
+    raw_dist = max(k * opt_atr, swing_dist)
+    cap_dist = max(1.5, entry_price * (max_cap_pct / 100.0))
+    sl_dist = round(max(1.5, min(cap_dist, raw_dist)), 2)
+    sl_price = round(max(0.5, entry_price - sl_dist), 2)
+    return sl_price, sl_dist, round(opt_atr, 2)
+
+
+def compute_option_extension(
+    ltp: float,
+    option_candles: Optional[pd.DataFrame] = None
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """
+    Measures how far the option LTP is extended above its own 1m VWAP / 9-EMA baseline
+    in % and in Wilder ATR(14) multiples (logged for future validation without filtering yet).
+    Returns (extension_pct, extension_atr, vwap_baseline).
+    """
+    if ltp <= 0 or option_candles is None or option_candles.empty or len(option_candles) < 3:
+        return None, None, None
+    try:
+        cols = {c: c.capitalize() for c in option_candles.columns}
+        df_opt = option_candles.rename(columns=cols)
+        vwap_s = calculate_daily_vwap(df_opt)
+        ema_s = df_opt["Close"].astype(float).ewm(span=min(9, len(df_opt)), adjust=False).mean()
+        vwap_val = float(vwap_s.iloc[-1]) if not vwap_s.empty and not pd.isna(vwap_s.iloc[-1]) else float(ema_s.iloc[-1])
+        atr_s = calculate_wilder_atr(df_opt, period=14)
+        opt_atr = float(atr_s.iloc[-1]) if not atr_s.empty and not pd.isna(atr_s.iloc[-1]) else max(1.0, ltp * 0.03)
+        opt_atr = max(0.5, opt_atr)
+        baseline = vwap_val if vwap_val > 0 else float(ema_s.iloc[-1])
+        ext_pct = round(((ltp - baseline) / baseline) * 100.0, 2) if baseline > 0 else 0.0
+        ext_atr = round((ltp - baseline) / opt_atr, 2)
+        return ext_pct, ext_atr, round(baseline, 2)
+    except Exception:
+        return None, None, None
 
 # =====================================================================
 # Whole-Lot Split & Execution Plan Builders
@@ -305,9 +383,23 @@ def format_trade_plan_telegram_alert(plan: TradePlan) -> str:
         "",
         f"*Contract:* `{plan.contract}` ({opt_emoji})",
         f"*Current Market Price (LTP):* *₹{plan.current_ltp:,.2f}* ({pct_str})",
-        f"*Setup Identified:* `{setup_clean}`",
+        f"*Setup Identified:* `{setup_clean}` | *Mode:* `{plan.pullback_mode}` | *Ver:* `{plan.strategy_version}`",
         f"📍 *Spot Price:* ₹{plan.spot_price:,.2f}",
         f"*Setup Score:* {plan.score:.0f}/100",
+    ]
+    if plan.dte is not None:
+        dte_line = f"📅 *DTE:* `{plan.dte} day(s)`"
+        if plan.dte_warning:
+            dte_line += f" ({plan.dte_warning})"
+        lines.append(dte_line)
+    if plan.iv is not None:
+        iv_line = f"📊 *IV:* `{plan.iv:.1f}%`"
+        if plan.iv_warning:
+            iv_line += f" ({plan.iv_warning})"
+        lines.append(iv_line)
+    if plan.extension_pct is not None:
+        lines.append(f"📐 *Option Extension:* `{plan.extension_pct:+.1f}%` ({plan.extension_atr:+.2f} ATR vs 1m VWAP)")
+    lines.extend([
         "",
         "──────────────────────────",
         "⚡ *PLAN A: IMMEDIATE BREAKOUT ENTRY (AT CURRENT PRICE)*",
@@ -321,8 +413,8 @@ def format_trade_plan_telegram_alert(plan: TradePlan) -> str:
         f"• *Max Loss ({pa.total_lots} Lot / {pa.total_quantity} Qty):* *-₹{pa.max_loss:,.2f}*",
         f"⚠️ *Rule: Strict SL placed below entry base. Do NOT hold below ₹{pa.stop_loss:,.2f}!*",
         "",
-        "🎯 *PREDICTED TARGETS (PROFIT BOOKING)*"
-    ]
+        "🎯 *PREDICTED TARGETS (PROFIT BOOKING)*",
+    ])
 
     emojis = ["1️⃣", "2️⃣", "3️⃣"]
     for t in pa.targets:
@@ -440,7 +532,15 @@ class OptionTradePredictor:
         atm_strike: Optional[int] = None,
         vix_value: float = 14.5,
         lots: Optional[int] = None,
-        db=None
+        db=None,
+        option_candles: Optional[pd.DataFrame] = None,
+        dte: Optional[int] = None,
+        dte_warning: Optional[str] = None,
+        iv: Optional[float] = None,
+        iv_warning: Optional[str] = None,
+        spot_df: Optional[pd.DataFrame] = None,
+        spot_trend_aligned: Optional[bool] = None,
+        spot_adx: Optional[float] = None
     ) -> TradePlan:
         """
         Creates a complete TradePlan with Plan A and Plan B calculated separately.
@@ -471,6 +571,15 @@ class OptionTradePredictor:
         ref_low = float(day_low) if day_low and day_low > 0 else (old_ltp if old_ltp > 0 else ltp * 0.95)
         ref_high = float(day_high) if day_high and day_high > ltp else ltp * 1.15
 
+        sl_k = get_system_setting_float("option_sl_atr_multiplier", 1.8, db=db)
+        sl_max_cap_pct = get_system_setting_float("option_sl_max_cap_pct", 12.0, db=db)
+        strong_adx_thresh = get_system_setting_float("adx_strong_trend_threshold", 25.0, db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
+
+        ext_pct, ext_atr, opt_vwap = compute_option_extension(ltp, option_candles)
+        adx_val = float(spot_adx) if spot_adx is not None else (calculate_adx(spot_df, 14) if spot_df is not None else 0.0)
+        pullback_mode = "STANDARD_38_50"
+
         # Check setup criteria
         is_surge = (one_min_pct_change >= 4.0 or day_pct_change >= 6.0) and (oi_change > 0 or volume >= 1000)
         is_demand = day_low is not None and abs(ltp - day_low) <= (2.0 * atr)
@@ -480,14 +589,19 @@ class OptionTradePredictor:
             setup_name = "MOMENTUM_BREAKOUT_SURGE"
             # Plan A (Market order)
             pa_entry = round(ltp, 2)
-            if ltp > 600:
-                risk_pct = 0.055
-            elif ltp < 60:
-                risk_pct = 0.090
+            if option_candles is not None and not option_candles.empty and len(option_candles) >= 3:
+                pa_sl, pa_risk, _ = calculate_option_candle_sl(
+                    pa_entry, option_candles, k=sl_k, max_cap_pct=sl_max_cap_pct
+                )
             else:
-                risk_pct = 0.076
-            pa_risk = round(max(3.0, ltp * risk_pct), 1)
-            pa_sl = round(pa_entry - pa_risk, 2)
+                if ltp > 600:
+                    risk_pct = 0.055
+                elif ltp < 60:
+                    risk_pct = 0.090
+                else:
+                    risk_pct = 0.076
+                pa_risk = round(min(pa_entry * (sl_max_cap_pct / 100.0), max(3.0, ltp * risk_pct)), 1)
+                pa_sl = round(pa_entry - pa_risk, 2)
             pa_t1 = round(pa_entry + pa_risk * 1.4, 2)
             pa_t2 = round(pa_entry + pa_risk * 2.9, 2)
             pa_t3 = round(pa_entry + pa_risk * 5.0, 2)
@@ -506,45 +620,90 @@ class OptionTradePredictor:
                 single_lot_target=single_lot_tgt
             )
 
-            # Plan B (Limit Pullback)
+            # Adaptive Pullback Depth based on Spot Trend Alignment + ADX(14)
             baseline_price = old_ltp if old_ltp > 0 else (ltp / (1.0 + max(one_min_pct_change, day_pct_change) / 100.0) if max(one_min_pct_change, day_pct_change) > 0 else ltp * 0.90)
             impulse_size = max(ltp - baseline_price, 2.0 * atr)
 
-            pullback_382 = round(ltp - 0.382 * impulse_size, 2)
-            pullback_500 = round(ltp - 0.500 * impulse_size, 2)
-            pb_entry = round(ltp - 0.44 * impulse_size, 2)
+            if spot_trend_aligned is True and adx_val >= max(strong_adx_thresh + 10.0, 35.0):
+                pullback_mode = "PLAN_A_ONLY"
+                plan_b = None
+            elif adx_val >= strong_adx_thresh and (spot_trend_aligned is True or spot_trend_aligned is None):
+                pullback_mode = "SHALLOW_236_VWAP"
+                fib_236 = round(ltp - 0.236 * impulse_size, 2)
+                if opt_vwap is not None and 0 < opt_vwap < ltp:
+                    pb_entry = round(max(fib_236, opt_vwap), 2)
+                else:
+                    pb_entry = fib_236
+                zone_low = round(min(pb_entry, ltp - 0.28 * impulse_size), 2)
+                zone_high = round(max(pb_entry, ltp - 0.15 * impulse_size), 2)
+                base_floor = min(ref_low if ref_low > 0 else baseline_price, zone_low - (1.0 * atr * atr_mult / 1.5))
+                raw_risk = pb_entry - base_floor
+                pb_risk = round(max(3.0, min(pb_entry * (sl_max_cap_pct / 100.0), raw_risk)), 2)
+                pb_sl = round(pb_entry - pb_risk, 2)
+                pb_t1 = round(pb_entry + pb_risk * 1.4, 2)
+                pb_t2 = round(max(pb_entry + pb_risk * 2.8, ltp), 2)
+                pb_t3 = round(max(pb_entry + pb_risk * 4.5, ltp + 0.382 * impulse_size), 2)
+                plan_b = build_execution_plan(
+                    plan_name="Plan B (Shallow 23.6% / VWAP Pullback)",
+                    plan_type="PLAN_B",
+                    entry_price=pb_entry,
+                    stop_loss=pb_sl,
+                    t1=pb_t1,
+                    t2=pb_t2,
+                    t3=pb_t3,
+                    total_lots=lots,
+                    lot_size=lot_size,
+                    execution_rule="Strong trend (ADX): shallow 23.6% / VWAP dip limit order",
+                    entry_zone_low=zone_low,
+                    entry_zone_high=zone_high,
+                    single_lot_target=single_lot_tgt
+                )
+            else:
+                pullback_mode = "STANDARD_38_50"
+                pullback_382 = round(ltp - 0.382 * impulse_size, 2)
+                pullback_500 = round(ltp - 0.500 * impulse_size, 2)
+                pb_entry = round(ltp - 0.44 * impulse_size, 2)
 
-            base_floor = min(ref_low if ref_low > 0 else baseline_price, pullback_500 - (1.0 * atr * atr_mult / 1.5))
-            raw_risk = pb_entry - base_floor
-            # Clamp risk at 18.0 max risk points (preserving 12:35 exact reproduction)
-            pb_risk = round(max(3.0, min(18.0, min(pb_entry * 0.15, raw_risk))), 2)
-            pb_sl = round(pb_entry - pb_risk, 2)
+                base_floor = min(ref_low if ref_low > 0 else baseline_price, pullback_500 - (1.0 * atr * atr_mult / 1.5))
+                raw_risk = pb_entry - base_floor
+                # Clamp risk at 18.0 max risk points (preserving 12:35 exact reproduction)
+                pb_risk = round(max(3.0, min(18.0, min(pb_entry * 0.15, raw_risk))), 2)
+                pb_sl = round(pb_entry - pb_risk, 2)
 
-            pb_t1 = round(pb_entry + pb_risk * 1.4, 2)
-            pb_t2 = round(max(pb_entry + pb_risk * 2.8, ltp), 2)
-            pb_t3 = round(max(pb_entry + pb_risk * 4.5, ltp + 0.382 * impulse_size), 2)
+                pb_t1 = round(pb_entry + pb_risk * 1.4, 2)
+                pb_t2 = round(max(pb_entry + pb_risk * 2.8, ltp), 2)
+                pb_t3 = round(max(pb_entry + pb_risk * 4.5, ltp + 0.382 * impulse_size), 2)
 
-            plan_b = build_execution_plan(
-                plan_name="Plan B (Limit Pullback Dip)",
-                plan_type="PLAN_B",
-                entry_price=pb_entry,
-                stop_loss=pb_sl,
-                t1=pb_t1,
-                t2=pb_t2,
-                t3=pb_t3,
-                total_lots=lots,
-                lot_size=lot_size,
-                execution_rule="WAIT FOR PULLBACK — Place limit buy in pullback zone; do NOT chase market order",
-                entry_zone_low=min(pullback_382, pullback_500),
-                entry_zone_high=max(pullback_382, pullback_500),
-                single_lot_target=single_lot_tgt
-            )
+                plan_b = build_execution_plan(
+                    plan_name="Plan B (Limit Pullback Dip)",
+                    plan_type="PLAN_B",
+                    entry_price=pb_entry,
+                    stop_loss=pb_sl,
+                    t1=pb_t1,
+                    t2=pb_t2,
+                    t3=pb_t3,
+                    total_lots=lots,
+                    lot_size=lot_size,
+                    execution_rule="WAIT FOR PULLBACK — Place limit buy in pullback zone; do NOT chase market order",
+                    entry_zone_low=min(pullback_382, pullback_500),
+                    entry_zone_high=max(pullback_382, pullback_500),
+                    single_lot_target=single_lot_tgt
+                )
 
             score = 88.0 if (oi_change > 5000 and volume > 50000) else 85.0
+            pb_note = (
+                f"Strong trend ADX ({adx_val:.1f}): Plan A only."
+                if plan_b is None
+                else (
+                    f"Plan B ({pullback_mode}) limit zone ₹{plan_b.entry_zone_low:.2f} - ₹{plan_b.entry_zone_high:.2f}."
+                    if pullback_mode == "SHALLOW_236_VWAP"
+                    else f"Plan B limit order waiting on 38.2%-50% Fibonacci pullback zone ₹{plan_b.entry_zone_low:.2f} - ₹{plan_b.entry_zone_high:.2f}."
+                )
+            )
             rationale = (
                 f"Impulsive momentum surge (+{day_pct_change:+.1f}% Day, +{one_min_pct_change:+.1f}% 1m). "
                 f"Plan A executes at market price ₹{pa_entry:.2f} with {pa_risk:.1f} pt SL ({pa_risk/pa_entry*100:.1f}%). "
-                f"Plan B limit order waiting on 38.2%-50% Fibonacci pullback zone ₹{plan_b.entry_zone_low:.2f} - ₹{plan_b.entry_zone_high:.2f}."
+                f"{pb_note}"
             )
 
         elif is_demand:
@@ -640,6 +799,14 @@ class OptionTradePredictor:
             plan_a=plan_a,
             plan_b=plan_b,
             score=score,
+            dte=dte,
+            dte_warning=dte_warning,
+            iv=iv,
+            iv_warning=iv_warning,
+            pullback_mode=pullback_mode,
+            extension_pct=ext_pct,
+            extension_atr=ext_atr,
+            strategy_version=strategy_ver,
             detected_time_utc=get_current_utc_time()
         )
 

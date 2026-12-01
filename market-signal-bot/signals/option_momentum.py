@@ -5,8 +5,15 @@ from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from signals.option_trades import OptionTradePredictor, TradePlan
-from config.system_settings import get_system_setting_float, get_system_setting_int
+from config.system_settings import (
+    get_system_setting_float,
+    get_system_setting_int,
+    get_system_setting_bool,
+    get_system_setting_str,
+)
 from signals.market_hours import get_current_utc_time
+from signals.price_sanity import TickSanityChecker
+from signals.option_chain_provider import calculate_dte
 from db.instruments import get_lot_size
 
 logger = logging.getLogger(__name__)
@@ -150,6 +157,8 @@ class OptionMomentumDetector:
         self.trade_predictor = OptionTradePredictor()
         # In-memory snapshot fallback when db session is not supplied
         self.previous_snapshots: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.sanity_checker = TickSanityChecker()
+        self._iv_history: Dict[str, List[float]] = {}
 
     def detect_momentum(self, option_chain: Dict[str, Any], symbol: str = "NIFTY", db: Optional[Session] = None) -> List[Dict[str, Any]]:
         """
@@ -193,6 +202,25 @@ class OptionMomentumDetector:
             "quantity" if option_chain.get("provider") == "angelone" else "contracts"
         )
 
+        # Config-driven Phase 3 quality/risk filters
+        max_premium = get_system_setting_float("max_premium", 600.0, db=db)
+        max_spread_pct = get_system_setting_float("max_spread_pct", 2.0, db=db)
+        min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
+        dte_warn_threshold = get_system_setting_int("dte_warn_threshold", 1, db=db)
+        skip_expiry_day = get_system_setting_bool("skip_expiry_day", False, db=db)
+        skip_day_before_expiry = get_system_setting_bool("skip_day_before_expiry", False, db=db)
+        iv_warn_mult = get_system_setting_float("iv_warn_multiplier", 1.3, db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
+
+        chain_expiry_dates = records.get("expiryDates") or []
+        default_expiry_str = chain_expiry_dates[0] if chain_expiry_dates else None
+
+        # Optional spot context (supplied by caller or lazily unavailable in pure unit tests)
+        spot_df = option_chain.get("_spot_df")
+        spot_adx = option_chain.get("_spot_adx")
+        spot_trend_aligned = option_chain.get("_spot_trend_aligned")
+        option_candles_map = option_chain.get("_option_candles_map") or {}
+
         for row in data_rows:
             strike = row.get("strikePrice")
             if not strike or strike < min_strike or strike > max_strike:
@@ -208,12 +236,76 @@ class OptionMomentumDetector:
                 raw_oi_change = int(opt_data.get("changeinOpenInterest", 0))
                 volume = int(opt_data.get("totalTradedVolume", 0))
                 day_pct_chg = float(opt_data.get("pChange", 0.0))
+                bid_price = float(opt_data.get("bidprice", 0.0) or 0.0)
+                ask_price = float(opt_data.get("askprice", 0.0) or 0.0)
 
                 if last_price <= 0:
                     continue
 
                 contract_str = f"{symbol} {strike} {opt_type}"
                 key = f"{strike}_{opt_type}"
+
+                # Seed sanity baseline from DB/memory snapshot if not yet tracked in memory
+                if contract_str not in self.sanity_checker._last_valid:
+                    if db is not None:
+                        from db.models import ContractSnapshot
+                        existing_snap = db.query(ContractSnapshot).filter(ContractSnapshot.contract == contract_str).first()
+                        if existing_snap and (existing_snap.last_price or 0.0) > 0:
+                            self.sanity_checker.seed(contract_str, float(existing_snap.last_price), existing_snap.timestamp)
+                    elif key in prev_snapshot and float(prev_snapshot[key].get("lastPrice", 0.0)) > 0:
+                        self.sanity_checker.seed(contract_str, float(prev_snapshot[key]["lastPrice"]))
+
+                # 1. Tick sanity check (rejects <= 0.05 and unconfirmed >50% jumps within seconds)
+                tick_ok, tick_reason = self.sanity_checker.validate_tick(contract_str, last_price, db=db)
+                if not tick_ok:
+                    logger.warning(f"Skipping bad option tick for {contract_str}: {tick_reason}")
+                    continue
+
+                # 2. Max premium filter (default 600)
+                if max_premium > 0 and last_price > max_premium:
+                    logger.debug(f"Skipping {contract_str}: premium ₹{last_price:.2f} > max_premium ₹{max_premium:.2f}")
+                    continue
+
+                # 3. Minimum OI filter (when OI field is reported)
+                if "openInterest" in opt_data and min_oi > 0 and oi < min_oi:
+                    logger.debug(f"Skipping {contract_str}: OI {oi:,} < min_option_oi {min_oi:,}")
+                    continue
+
+                # 4. Spread filter ONLY when valid bid > 0 and ask > 0
+                spread_pct = None
+                if bid_price > 0 and ask_price > 0 and ask_price >= bid_price:
+                    spread_pct = round(((ask_price - bid_price) / last_price) * 100.0, 2)
+                    if spread_pct > max_spread_pct:
+                        logger.info(f"Skipping {contract_str}: spread {spread_pct:.2f}% > max_spread_pct {max_spread_pct:.2f}%")
+                        continue
+
+                # 5. DTE calculation & warning (skip only when explicitly configured)
+                expiry_str = opt_data.get("expiryDate") or default_expiry_str
+                dte_val = calculate_dte(expiry_str)
+                dte_warning = None
+                if dte_val is not None:
+                    if dte_val == 0 and skip_expiry_day:
+                        logger.info(f"Skipping {contract_str}: 0 DTE (skip_expiry_day=True)")
+                        continue
+                    if dte_val == 1 and skip_day_before_expiry:
+                        logger.info(f"Skipping {contract_str}: 1 DTE (skip_day_before_expiry=True)")
+                        continue
+                    if dte_val <= dte_warn_threshold:
+                        dte_warning = f"HIGH THETA RISK ({dte_val} DTE)"
+
+                # 6. Implied Volatility check & rolling average warning
+                iv_val = opt_data.get("impliedVolatility")
+                iv_float = round(float(iv_val), 1) if (iv_val is not None and float(iv_val) > 0) else None
+                iv_warning = None
+                if iv_float is not None:
+                    hist_list = self._iv_history.setdefault(symbol, [])
+                    if len(hist_list) >= 3:
+                        avg_iv = sum(hist_list[-30:]) / len(hist_list[-30:])
+                        if avg_iv > 0 and iv_float >= avg_iv * iv_warn_mult:
+                            iv_warning = f"HIGH IV ({iv_float:.1f}% vs {avg_iv:.1f}% avg)"
+                    hist_list.append(iv_float)
+                    if len(hist_list) > 100:
+                        self._iv_history[symbol] = hist_list[-100:]
 
                 if db is not None:
                     old_price, interval_vol, interval_oi = get_and_update_contract_snapshot(
@@ -257,6 +349,7 @@ class OptionMomentumDetector:
                 buildup_fired = is_oi_buildup(one_min_pct, interval_vol_contracts, interval_oi, db=db)
 
                 if spike_fired or buildup_fired:
+                    opt_candles = option_candles_map.get(contract_str)
                     trade_plan = self.trade_predictor.generate_trade_plan(
                         contract_name=contract_str,
                         current_ltp=last_price,
@@ -267,7 +360,15 @@ class OptionMomentumDetector:
                         volume=interval_vol_contracts,
                         spot_price=spot_price,
                         atm_strike=atm_strike,
-                        db=db
+                        db=db,
+                        option_candles=opt_candles,
+                        dte=dte_val,
+                        dte_warning=dte_warning,
+                        iv=iv_float,
+                        iv_warning=iv_warning,
+                        spot_df=spot_df,
+                        spot_trend_aligned=spot_trend_aligned,
+                        spot_adx=spot_adx,
                     )
 
                     alert = {
@@ -275,17 +376,29 @@ class OptionMomentumDetector:
                         "strike": strike,
                         "option_type": opt_type,
                         "contract": contract_str,
+                        "symboltoken": opt_data.get("symboltoken"),
+                        "tradingsymbol": opt_data.get("tradingsymbol"),
                         "old_premium": old_price,
                         "new_premium": last_price,
                         "pct_change": round(one_min_pct, 2),
                         "day_pct_change": round(day_pct_chg, 2),
                         "oi_change": interval_oi,
+                        "open_interest": oi,
                         "volume": volume_contracts,
                         "interval_volume": interval_vol_contracts,
                         "volume_unit": "contracts",
                         "spot_price": spot_price,
                         "data_source": data_source,
                         "timestamp": get_current_utc_time().isoformat(),
+                        "dte": dte_val,
+                        "dte_warning": dte_warning,
+                        "spread_pct": spread_pct,
+                        "iv": iv_float,
+                        "iv_warning": iv_warning,
+                        "pullback_mode": trade_plan.pullback_mode,
+                        "extension_pct": trade_plan.extension_pct,
+                        "extension_atr": trade_plan.extension_atr,
+                        "strategy_version": strategy_ver,
                         # TradePlan object
                         "trade_plan": trade_plan,
                         # Flat compatibility fields

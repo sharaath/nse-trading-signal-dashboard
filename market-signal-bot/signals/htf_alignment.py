@@ -2,21 +2,31 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Any, Tuple, Optional
 
+from config.system_settings import get_system_setting_bool, get_system_setting_int
+from signals.engine import calculate_daily_vwap, calculate_adx
+
+
 def calculate_htf_alignment(
     df: pd.DataFrame,
     current_spot: float,
-    direction: str = "BULLISH"
+    direction: str = "BULLISH",
+    futures_df: Optional[pd.DataFrame] = None,
+    db=None
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
-    Enforces Higher Timeframe (HTF) Alignment Gate:
-    - Resamples to 15-Minute candles.
-    - Computes 15M 20 EMA and Session VWAP.
-    - BULLISH (CE): Spot must be strictly > 15M 20 EMA AND > Session VWAP.
-    - BEARISH (PE): Spot must be strictly < 15M 20 EMA AND < Session VWAP.
+    Enforces Spot Trend Confirmation (Higher Timeframe & Session VWAP Alignment):
+    - Controlled by `spot_trend_confirmation_enabled` (default True / ON).
+    - Computes short EMA (`spot_short_ema_period`, default 9) and daily-reset Session VWAP
+      (resetting at 09:15 IST using near-month futures volume when spot index has zero volume).
+    - CE (BULLISH): Spot must be > short EMA AND > Daily VWAP.
+    - PE (BEARISH): Spot must be < short EMA AND < Daily VWAP.
     """
+    if not get_system_setting_bool("spot_trend_confirmation_enabled", True, db=db):
+        return True, "Spot trend confirmation disabled by config", {}
+
     if df is None or df.empty or len(df) < 5:
-        return True, "Insufficient bars for HTF filter (pass-through)", {}
-    
+        return True, "Insufficient bars for spot trend filter (pass-through)", {}
+
     # Resample to 15m if input contains intraday 1m/5m bars
     if len(df) >= 30:
         try:
@@ -31,20 +41,20 @@ def calculate_htf_alignment(
     if len(df_15m) < 3:
         df_15m = df.copy()
 
-    # Calculate 15M 20 EMA (or span bounded by length)
-    span = min(20, len(df_15m))
-    ema_20 = float(df_15m["Close"].ewm(span=span, adjust=False).mean().iloc[-1])
+    ema_period = get_system_setting_int("spot_short_ema_period", 9, db=db)
+    span = min(max(2, ema_period), len(df_15m))
+    short_ema = float(df_15m["Close"].ewm(span=span, adjust=False).mean().iloc[-1])
 
-    # Calculate Session VWAP
-    if "Volume" in df_15m.columns and df_15m["Volume"].sum() > 0:
-        typical_price = (df_15m["High"] + df_15m["Low"] + df_15m["Close"]) / 3.0
-        vwap = float(np.sum(typical_price * df_15m["Volume"]) / df_15m["Volume"].sum())
-    else:
-        vwap = float(df_15m["Close"].mean())
+    # Daily-reset Session VWAP (09:15 IST, substitutes futures volume if spot volume == 0)
+    vwap_series = calculate_daily_vwap(df, futures_df=futures_df)
+    vwap = float(vwap_series.iloc[-1]) if not vwap_series.empty else float(df_15m["Close"].iloc[-1])
+    adx_val = calculate_adx(df_15m, period=14) if len(df_15m) >= 28 else calculate_adx(df, period=14)
 
     metrics = {
-        "ema_20": round(ema_20, 2),
+        "ema_short": round(short_ema, 2),
+        "ema_20": round(short_ema, 2),  # backward-compat alias
         "vwap": round(vwap, 2),
+        "adx": round(adx_val, 2),
         "spot": round(current_spot, 2)
     }
 
@@ -52,14 +62,14 @@ def calculate_htf_alignment(
     is_bullish_dir = direction_clean in ["BULLISH", "BUY", "CE", "BUY_CALL"]
 
     if is_bullish_dir:
-        if current_spot < ema_20:
-            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) below 15M 20 EMA (₹{ema_20:.2f})", metrics
+        if current_spot < short_ema:
+            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) below EMA{span} (₹{short_ema:.2f})", metrics
         if current_spot < vwap:
-            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) below Session VWAP (₹{vwap:.2f})", metrics
-        return True, f"HTF Bullish Confluence: Spot > 15M 20 EMA (₹{ema_20:.2f}) and VWAP (₹{vwap:.2f})", metrics
+            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) below Daily VWAP (₹{vwap:.2f})", metrics
+        return True, f"HTF Bullish Confluence: Spot > EMA{span} (₹{short_ema:.2f}) and Daily VWAP (₹{vwap:.2f}, ADX: {adx_val:.1f})", metrics
     else:
-        if current_spot > ema_20:
-            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) above 15M 20 EMA (₹{ema_20:.2f})", metrics
+        if current_spot > short_ema:
+            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) above EMA{span} (₹{short_ema:.2f})", metrics
         if current_spot > vwap:
-            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) above Session VWAP (₹{vwap:.2f})", metrics
-        return True, f"HTF Bearish Confluence: Spot < 15M 20 EMA (₹{ema_20:.2f}) and VWAP (₹{vwap:.2f})", metrics
+            return False, f"HTF Trend Mismatch: Spot (₹{current_spot:.2f}) above Daily VWAP (₹{vwap:.2f})", metrics
+        return True, f"HTF Bearish Confluence: Spot < EMA{span} (₹{short_ema:.2f}) and Daily VWAP (₹{vwap:.2f}, ADX: {adx_val:.1f})", metrics

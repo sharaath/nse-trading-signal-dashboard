@@ -475,5 +475,76 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         provider = NSEOptionChainProvider()
         return provider.fetch_option_chain(symbol)
 
+    def get_contract_candles(
+        self,
+        exchange: str,
+        symboltoken: str,
+        interval: str = "1m",
+        lookback_minutes: int = 120
+    ) -> pd.DataFrame:
+        """Fetches recent 1m/5m OHLCV candles for a futures or option contract token via SmartAPI."""
+        if not self.is_connected or not self.smart_client or not symboltoken:
+            return pd.DataFrame()
+        try:
+            interval_map = {
+                "1m": "ONE_MINUTE",
+                "5m": "FIVE_MINUTE",
+                "15m": "FIFTEEN_MINUTE",
+            }
+            angel_interval = interval_map.get(interval, "ONE_MINUTE")
+            now = datetime.now(timezone.utc)
+            from_dt = now - timedelta(minutes=max(60, lookback_minutes))
+            params = {
+                "exchange": exchange,
+                "symboltoken": str(symboltoken),
+                "interval": angel_interval,
+                "fromdate": from_dt.strftime("%Y-%m-%d %H:%M"),
+                "todate": now.strftime("%Y-%m-%d %H:%M"),
+            }
+            res = self.smart_client.getCandleData(params)
+            if isinstance(res, dict) and (res.get("errorCode") == "AG8001" or res.get("message") == "Invalid Token"):
+                if self.refresh_session():
+                    res = self.smart_client.getCandleData(params)
+            if res and res.get("status") and res.get("data"):
+                df_opt = pd.DataFrame(res["data"], columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"])
+                df_opt["Date"] = pd.to_datetime(df_opt["Timestamp"])
+                df_opt.set_index("Date", inplace=True)
+                df_opt.drop(columns=["Timestamp"], inplace=True)
+                return df_opt
+        except Exception as e:
+            logger.debug(f"Could not fetch contract candles for token {symboltoken}: {e}")
+        return pd.DataFrame()
+
+    def get_near_month_futures_history(self, symbol: str, interval: str = "15m") -> pd.DataFrame:
+        """
+        Fetches near-month index futures OHLCV (e.g., NIFTY/BANKNIFTY NFO FUT)
+        so intraday Daily VWAP can use real exchange futures volume when spot volume is 0.
+        """
+        if not self.is_connected or not self.smart_client:
+            return pd.DataFrame()
+        sym_clean = symbol.upper().replace("^", "")
+        if sym_clean in ("NSEI", "NIFTY50", "NIFTY"):
+            base_sym = "NIFTY"
+        elif sym_clean in ("NSEBANK", "BANKNIFTY"):
+            base_sym = "BANKNIFTY"
+        else:
+            return pd.DataFrame()
+        try:
+            res = self.smart_client.searchScrip("NFO", f"{base_sym}FUT")
+            if not res or not res.get("status") or not res.get("data"):
+                res = self.smart_client.searchScrip("NFO", base_sym)
+            if res and res.get("status") and res.get("data"):
+                fut_candidates = [
+                    x for x in res["data"]
+                    if str(x.get("tradingsymbol", "")).startswith(base_sym)
+                    and str(x.get("tradingsymbol", "")).endswith("FUT")
+                ]
+                if fut_candidates:
+                    tok = str(fut_candidates[0].get("symboltoken"))
+                    return self.get_contract_candles("NFO", tok, interval=interval, lookback_minutes=720)
+        except Exception as e:
+            logger.debug(f"Futures volume lookup skipped for {base_sym}: {e}")
+        return pd.DataFrame()
+
     def get_source_type(self) -> str:
         return "LIVE" if self.is_connected else "DATA UNAVAILABLE"

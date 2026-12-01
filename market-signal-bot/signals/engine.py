@@ -28,6 +28,99 @@ from ml.prediction import MLPredictionEngine
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 
+
+def calculate_wilder_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """
+    Computes true Wilder's Average True Range (ATR) using True Range:
+      TR = max(High - Low, |High - prev Close|, |Low - prev Close|)
+    Uses Wilder's AverageTrueRange when len(df) >= period, and Wilder RMA
+    (ewm alpha=1/period) for short candle buffers (< period).
+    """
+    if df is None or df.empty:
+        return pd.Series(dtype=float)
+
+    high = df["High"].astype(float)
+    low = df["Low"].astype(float)
+    close = df["Close"].astype(float)
+
+    if len(df) >= period and period >= 2:
+        try:
+            atr_ta = ta.volatility.AverageTrueRange(high=high, low=low, close=close, window=period).average_true_range()
+            if not pd.isna(atr_ta.iloc[-1]) and float(atr_ta.iloc[-1]) > 0:
+                return atr_ta
+        except Exception:
+            pass
+
+    prev_close = close.shift(1)
+    tr1 = high - low
+    tr2 = (high - prev_close).abs()
+    tr3 = (low - prev_close).abs()
+    true_range = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    return true_range.ewm(alpha=1.0 / max(1, period), adjust=False, min_periods=1).mean()
+
+
+def calculate_daily_vwap(df: pd.DataFrame, futures_df: Optional[pd.DataFrame] = None) -> pd.Series:
+    """
+    Computes intraday Session VWAP that resets at every 09:15 IST trading session boundary.
+
+    Note on NSE Spot Index Volume:
+    NSE spot indices (^NSEI NIFTY 50, ^NSEBANK BANK NIFTY) report Volume = 0 on cash index feeds
+    because index baskets are not directly exchange-traded. When spot Volume is zero or unavailable,
+    this helper substitutes aligned near-month futures volume from `futures_df` when provided, and
+    otherwise falls back to an intraday daily-reset typical-price TWAP (H+L+C)/3.
+    """
+    if df is None or df.empty:
+        return pd.Series(dtype=float)
+
+    work = df.copy()
+    typical_price = (work["High"].astype(float) + work["Low"].astype(float) + work["Close"].astype(float)) / 3.0
+
+    # Derive IST session grouping key (reset at each 09:15 IST market open)
+    if isinstance(work.index, pd.DatetimeIndex):
+        idx = work.index
+        if idx.tz is None:
+            idx_ist = idx.tz_localize(timezone.utc).tz_convert(IST)
+        else:
+            idx_ist = idx.tz_convert(IST)
+        # Shift bars before 09:15 back slightly so 09:15+ defines the active session day cleanly
+        session_dates = (idx_ist - pd.Timedelta(hours=9, minutes=15)).date
+    else:
+        session_dates = pd.Series(["session"] * len(work), index=work.index)
+
+    vols = work["Volume"].astype(float) if "Volume" in work.columns else pd.Series(0.0, index=work.index)
+    if vols.sum() <= 0 and futures_df is not None and not futures_df.empty and "Volume" in futures_df.columns:
+        fut_vol = futures_df["Volume"].astype(float)
+        if fut_vol.sum() > 0:
+            vols = fut_vol.reindex(work.index, method="nearest", tolerance=pd.Timedelta(minutes=15)).fillna(0.0)
+
+    if vols.sum() > 0:
+        pv = typical_price * vols
+        cum_pv = pv.groupby(session_dates).cumsum()
+        cum_vol = vols.groupby(session_dates).cumsum()
+        fallback_twap = typical_price.groupby(session_dates).expanding().mean().reset_index(level=0, drop=True)
+        vwap = cum_pv / cum_vol.replace(0.0, np.nan)
+        return vwap.fillna(fallback_twap)
+
+    # Graceful fallback when neither spot nor futures volume is populated: daily-reset typical price TWAP
+    return typical_price.groupby(session_dates).expanding().mean().reset_index(level=0, drop=True)
+
+
+def calculate_adx(df: pd.DataFrame, period: int = 14) -> float:
+    """Computes Wilder's ADX(14) trend strength score (0-100); returns 0.0 when insufficient bars."""
+    if df is None or df.empty or len(df) < period * 2:
+        return 0.0
+    try:
+        adx_series = ta.trend.ADXIndicator(
+            high=df["High"].astype(float),
+            low=df["Low"].astype(float),
+            close=df["Close"].astype(float),
+            window=period
+        ).adx()
+        val = float(adx_series.iloc[-1])
+        return 0.0 if pd.isna(val) else round(val, 2)
+    except Exception:
+        return 0.0
+
 def load_db_weights_and_settings() -> Tuple[Dict[str, float], float, float, float]:
     """Loads weights and thresholds from db settings."""
     db = SessionLocal()
@@ -267,8 +360,8 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
         strategy_score += weights.get("fvg", 10)
         reasons_list.append("Valid FVG confluence")
         
-    # VWAP (10 pts)
-    df["VWAP"] = df["Close"].rolling(20).mean() # fallback VWAP proxy
+    # VWAP (10 pts) - Real daily-reset Session VWAP (09:15 IST)
+    df["VWAP"] = calculate_daily_vwap(df)
     if not df.empty and close_price > float(df.iloc[-1]["VWAP"]) and htf_bias == "BULLISH":
         strategy_score += weights.get("vwap", 10)
         reasons_list.append("Price above VWAP")
@@ -299,8 +392,9 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
         opt_delta = 0.55 if opt_type == "CE" else -0.55
         opt_contract = None
 
-    # Calculate Stop Loss and Targets
-    atr = float(df["Close"].rolling(14).std().iloc[-1]) # proxy ATR
+    # Calculate Stop Loss and Targets using real Wilder ATR(14)
+    atr_series = calculate_wilder_atr(df, period=14)
+    atr = float(atr_series.iloc[-1]) if not atr_series.empty and not pd.isna(atr_series.iloc[-1]) else max(1.0, close_price * 0.005)
     spot_risk = 2.0 * atr
     opt_risk = abs(opt_delta) * spot_risk
     opt_sl = max(opt_entry * 0.70, opt_entry - opt_risk)
@@ -543,12 +637,13 @@ def calculate_crt_po3_signal(
     # ----------------------------------------------------
     # GATE 6: Minimum Risk to Reward Ratio (Index Level)
     # ----------------------------------------------------
-    # Calculate 15M ATR for structural risk normalization & fallback
-    if df_15m is not None and len(df_15m) >= 14:
+    # Calculate 15M Wilder ATR(14) for structural risk normalization & fallback
+    if df_15m is not None and len(df_15m) >= 2:
         try:
-            atr_15m = float(ta.volatility.AverageTrueRange(df_15m["High"], df_15m["Low"], df_15m["Close"], window=14).average_true_range().iloc[-1])
+            atr_series = calculate_wilder_atr(df_15m, period=14)
+            atr_15m = float(atr_series.iloc[-1])
         except Exception:
-            atr_15m = float(df_15m["Close"].rolling(14).std().iloc[-1])
+            atr_15m = 20.0
     else:
         atr_15m = 20.0
     if pd.isna(atr_15m) or atr_15m <= 0:
@@ -745,8 +840,12 @@ def calculate_crt_po3_signal(
             score += 1.0
             score_parts["volume_expansion"] = 1.0
 
-    # VWAP Confirmation (+1)
-    vwap_val = float(df_1m["Close"].rolling(20).mean().iloc[-1])
+    # VWAP Confirmation (+1) - Daily-reset Session VWAP when volume exists; short rolling benchmark if volume is 0
+    if "Volume" in df_1m.columns and df_1m["Volume"].sum() > 0:
+        vwap_series = calculate_daily_vwap(df_1m)
+        vwap_val = float(vwap_series.iloc[-1]) if not vwap_series.empty else close_price
+    else:
+        vwap_val = float(df_1m["Close"].rolling(20, min_periods=1).mean().iloc[-1])
     if (direction == "BULLISH" and close_price > vwap_val) or (direction == "BEARISH" and close_price < vwap_val):
         score += 1.0
         score_parts["vwap_alignment"] = 1.0

@@ -35,6 +35,23 @@ HEADERS = {
     "Referer": "https://www.nseindia.com/option-chain",
 }
 
+def calculate_dte(expiry_str: Optional[str], now_ist: Optional[datetime] = None) -> Optional[int]:
+    """Calculates Days-To-Expiry (DTE) in IST calendar days (0 on expiry day)."""
+    if not expiry_str:
+        return None
+    ref_ist = (
+        now_ist if (now_ist and now_ist.tzinfo and str(now_ist.tzinfo) == "Asia/Kolkata")
+        else (now_ist.astimezone(IST) if now_ist else datetime.now(timezone.utc).astimezone(IST))
+    )
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d%b%y", "%b-%Y"):
+        try:
+            exp_dt = datetime.strptime(str(expiry_str).strip(), fmt).date()
+            return max(0, (exp_dt - ref_ist.date()).days)
+        except Exception:
+            continue
+    return None
+
+
 class NSEOptionChainProvider:
     _angel_scrip_cache: Dict[str, List[Dict[str, Any]]] = {}
     _prev_oi_cache: Dict[str, int] = {}
@@ -284,10 +301,12 @@ class NSEOptionChainProvider:
 
             data_list = [v for v in rows_by_strike.values() if v["CE"] or v["PE"]]
             if data_list:
+                expiry_str_fmt = target_expiry.strftime("%d-%b-%Y")
                 logger.info(f"[OPTION_DATA_UPDATED] Fetched live option chain for {symbol} directly from Angel One (Spot: {spot_price}, Strikes: {len(data_list)})")
                 return {
                     "records": {
                         "underlyingValue": spot_price,
+                        "expiryDates": [expiry_str_fmt],
                         "timestamp": now_dt.strftime("%d-%b-%Y %H:%M:%S"),
                         "data": data_list
                     },
@@ -492,12 +511,21 @@ class NSEOptionChainProvider:
 
         # Sort strikes ascending
         formatted_chain.sort(key=lambda x: x["strike"])
+        dte_val = calculate_dte(expiry_str)
+        all_ivs = [
+            iv for row in formatted_chain
+            for iv in (row.get("ce_iv"), row.get("pe_iv"))
+            if iv and iv > 0
+        ]
+        avg_iv = round(sum(all_ivs) / len(all_ivs), 1) if all_ivs else 15.0
 
         return {
             "symbol": symbol.upper(),
             "spot_price": spot_price,
             "atm_strike": atm_strike,
             "expiry_date": expiry_str or (now + timedelta(days=4)).strftime("%d-%b-%Y"),
+            "dte": dte_val,
+            "avg_iv": avg_iv,
             "data_source": data_source,
             "chain": formatted_chain
         }
