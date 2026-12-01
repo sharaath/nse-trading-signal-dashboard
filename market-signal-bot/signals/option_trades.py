@@ -43,6 +43,9 @@ class ExecutionPlan(BaseModel):
     max_loss: float
     capital_required: float
     targets: List[TargetDetail]
+    t1_price: float = 0.0
+    t2_price: float = 0.0
+    t3_price: float = 0.0
     blended_profit: float
     blended_reward_points: float
     risk_reward_ratio: float
@@ -256,6 +259,9 @@ def build_execution_plan(
         max_loss=max_loss,
         capital_required=capital_required,
         targets=targets,
+        t1_price=t1,
+        t2_price=t2,
+        t3_price=t3,
         blended_profit=blended_profit,
         blended_reward_points=blended_reward_points,
         risk_reward_ratio=risk_reward_ratio,
@@ -385,6 +391,21 @@ def format_trade_plan_telegram_alert(plan: TradePlan) -> str:
     ])
 
     return "\n".join(lines)
+
+STATUS_BANNER_MARKER = "\n\n──────────────────────────\n📢 *LIVE STATUS UPDATE:*"
+
+def append_status_banner_to_alert(original_text: str, status_banner: str) -> str:
+    """
+    Updates or appends a live status banner onto an existing Telegram alert message
+    for editMessageText without duplicating banners or exceeding Telegram's 4096-char limit.
+    """
+    base = original_text or ""
+    if STATUS_BANNER_MARKER in base:
+        base = base.split(STATUS_BANNER_MARKER)[0]
+    updated = f"{base}{STATUS_BANNER_MARKER}\n{status_banner}"
+    if len(updated) > 4000:
+        updated = updated[:3997] + "..."
+    return updated
 
 
 # =====================================================================

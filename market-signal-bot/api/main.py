@@ -438,6 +438,9 @@ class OptionMomentumResponse(BaseModel):
     volume_unit: Optional[str] = "contracts"
     spot_price: float
     data_source: str = "live"
+    setup_type: Optional[str] = None
+    status: Optional[str] = "PENDING"
+    telegram_message_id: Optional[int] = None
     timestamp: datetime
 
     model_config = ConfigDict(from_attributes=True)
@@ -1043,6 +1046,43 @@ def health(db: Session = Depends(get_db)):
         "system_mode": system_mode
     }
 
+def _compute_plan_comparison(db: Session) -> Dict[str, Any]:
+    """Computes fill rate, missed-move rate, win rate, and average R per plan type (PLAN_A vs PLAN_B)."""
+    all_trades = [
+        t for t in db.query(PaperTrade).all()
+        if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
+    ]
+    comparison: Dict[str, Any] = {}
+    for plan_key in ["PLAN_A", "PLAN_B"]:
+        subset = [t for t in all_trades if (t.plan_type or "PLAN_A") == plan_key]
+        total = len(subset)
+        filled = [
+            t for t in subset
+            if t.status in ("ACTIVE", "CLOSED")
+            or (t.outcome_status in ("FILLED", "T1_HIT", "T2_HIT", "T3_HIT", "SL_HIT"))
+        ]
+        missed = [t for t in subset if t.status == "MISSED" or t.outcome_status == "MISSED"]
+        expired = [t for t in subset if t.status == "EXPIRED" or t.outcome_status == "EXPIRED"]
+        pending = [t for t in subset if t.status == "PENDING"]
+        closed = [t for t in subset if t.status == "CLOSED"]
+        wins = sum(1 for t in closed if (t.net_pnl or 0.0) > 0)
+        avg_r = round(float(np.mean([float(t.realized_r or 0.0) for t in closed])), 2) if closed else 0.0
+        comparison[plan_key] = {
+            "total": total,
+            "filled": len(filled),
+            "missed": len(missed),
+            "expired": len(expired),
+            "pending": len(pending),
+            "closed_count": len(closed),
+            "fill_rate_pct": round((len(filled) / total * 100.0), 1) if total > 0 else 0.0,
+            "missed_rate_pct": round((len(missed) / total * 100.0), 1) if total > 0 else 0.0,
+            "expired_rate_pct": round((len(expired) / total * 100.0), 1) if total > 0 else 0.0,
+            "win_rate_pct": round((wins / len(closed) * 100.0), 1) if closed else 0.0,
+            "avg_r": avg_r,
+            "net_pnl": round(sum(float(t.net_pnl or 0.0) for t in closed), 2),
+        }
+    return comparison
+
 @app.get("/analytics/performance")
 def get_analytics_performance(db: Session = Depends(get_db)):
     """Calculates Gross vs Net metrics from Trade Journal logs (excluding flagged phantom fills)."""
@@ -1051,6 +1091,7 @@ def get_analytics_performance(db: Session = Depends(get_db)):
         if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
     ]
     total_signals = db.query(SignalHistory).count()
+    plan_comparison = _compute_plan_comparison(db)
     
     if not trades:
         total_no_trades = db.query(SignalHistory).filter(SignalHistory.signal == "HOLD").count()
@@ -1081,7 +1122,8 @@ def get_analytics_performance(db: Session = Depends(get_db)):
             "sl_hit_rate": 0.0,
             "avg_holding_time_mins": 0.0,
             "segment_markets": {},
-            "segment_types": {}
+            "segment_types": {},
+            "plan_comparison": plan_comparison,
         }
 
     total_trades = len(trades)
@@ -1213,7 +1255,8 @@ def get_analytics_performance(db: Session = Depends(get_db)):
         "sl_hit_rate": round((sl_hits / total_trades) * 100.0, 1) if total_trades > 0 else 0.0,
         "avg_holding_time_mins": round(avg_hold, 1),
         "segment_markets": segment_markets,
-        "segment_types": segment_types
+        "segment_types": segment_types,
+        "plan_comparison": plan_comparison,
     }
 
 
@@ -1225,11 +1268,34 @@ def get_analytics_breakdown(db: Session = Depends(get_db)):
         t for t in db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
         if not (t.audit_flag and "PHANTOM_LIMIT_FILL" in t.audit_flag)
     ]
+    plan_comparison = _compute_plan_comparison(db)
     if not trades:
-        return {"setups": {}, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
+        return {"setups": {}, "setup_types": {}, "plan_comparison": plan_comparison, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
+
+    def _r_stats(matched_list):
+        win_c = sum(1 for t in matched_list if (t.net_pnl or 0.0) > 0)
+        losses = [t for t in matched_list if (t.net_pnl or 0.0) <= 0]
+        sum_w = sum((t.net_pnl or 0.0) for t in matched_list if (t.net_pnl or 0.0) > 0)
+        sum_l = abs(sum((t.net_pnl or 0.0) for t in losses))
+        r_vals = [float(t.realized_r or 0.0) for t in matched_list]
+        return {
+            "count": len(matched_list),
+            "win_rate": round(win_c / len(matched_list) * 100.0, 1),
+            "avg_r": round(float(np.mean(r_vals)), 2) if r_vals else 0.0,
+            "profit_factor": round(sum_w / sum_l if sum_l > 0 else 999.0, 2),
+            "net_pnl": round(sum((t.net_pnl or 0.0) for t in matched_list), 2),
+        }
+
+    # Named setup_type breakdown (Phase 2 tracking)
+    setup_types_breakdown = {}
+    distinct_setups = sorted({t.setup_type for t in trades if getattr(t, "setup_type", None)})
+    for stype in distinct_setups:
+        matched_st = [t for t in trades if t.setup_type == stype]
+        if matched_st:
+            setup_types_breakdown[stype] = _r_stats(matched_st)
 
     # Strategy Setups Breakdown
-    setup_breakdown = {}
+    setup_breakdown = dict(setup_types_breakdown)
     setup_names = {
         "Liquidity Sweep": "Sweep",
         "MSS": "MSS",
@@ -1240,37 +1306,18 @@ def get_analytics_breakdown(db: Session = Depends(get_db)):
         "CRT": "CRT"
     }
     for label, pattern in setup_names.items():
-        matched = [t for t in trades if pattern in t.reason]
+        matched = [t for t in trades if t.reason and pattern in t.reason]
         if matched:
-            win_count = sum(1 for t in matched if t.net_pnl > 0)
-            losses = [t for t in matched if t.net_pnl <= 0]
-            sum_win = sum(t.net_pnl for t in matched if t.net_pnl > 0)
-            sum_loss = abs(sum(t.net_pnl for t in losses))
-            
-            setup_breakdown[label] = {
-                "count": len(matched),
-                "win_rate": round(win_count / len(matched) * 100.0, 1),
-                "profit_factor": round(sum_win / sum_loss if sum_loss > 0 else 999.0, 2),
-                "net_pnl": round(sum(t.net_pnl for t in matched), 2)
-            }
+            setup_breakdown[label] = _r_stats(matched)
             
     # Combined Confluence (more than 2 patterns in reason)
     confluence_matched = []
     for t in trades:
-        count = sum(1 for pat in setup_names.values() if pat in t.reason)
+        count = sum(1 for pat in setup_names.values() if t.reason and pat in t.reason)
         if count >= 2:
             confluence_matched.append(t)
     if confluence_matched:
-        win_count = sum(1 for t in confluence_matched if t.net_pnl > 0)
-        losses = [t for t in confluence_matched if t.net_pnl <= 0]
-        sum_win = sum(t.net_pnl for t in confluence_matched if t.net_pnl > 0)
-        sum_loss = abs(sum(t.net_pnl for t in losses))
-        setup_breakdown["Combined Confluence"] = {
-            "count": len(confluence_matched),
-            "win_rate": round(win_count / len(confluence_matched) * 100.0, 1),
-            "profit_factor": round(sum_win / sum_loss if sum_loss > 0 else 999.0, 2),
-            "net_pnl": round(sum(t.net_pnl for t in confluence_matched), 2)
-        }
+        setup_breakdown["Combined Confluence"] = _r_stats(confluence_matched)
 
     # Signal Score buckets
     score_breakdown = {}
@@ -1328,6 +1375,8 @@ def get_analytics_breakdown(db: Session = Depends(get_db)):
 
     return {
         "setups": setup_breakdown,
+        "setup_types": setup_types_breakdown,
+        "plan_comparison": plan_comparison,
         "signal_quality": score_breakdown,
         "ml_probability": ml_breakdown,
         "time_of_day": time_breakdown

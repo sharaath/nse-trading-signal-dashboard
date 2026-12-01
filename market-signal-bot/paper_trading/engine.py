@@ -4,9 +4,10 @@ from datetime import datetime, timezone
 from typing import Any, Optional, List, Dict
 from sqlalchemy.orm import Session
 
-from db.models import PaperTrade, SystemSettings, UserSubscription
+from db.models import PaperTrade, SystemSettings, UserSubscription, OptionMomentumHistory
 from signals.option_chain_provider import NSEOptionChainProvider
-from worker.option_scanner import send_telegram_alert
+from signals.option_trades import append_status_banner_to_alert
+from worker.option_scanner import send_telegram_alert, edit_telegram_alert
 from signals.providers import get_data_provider
 from signals.market_hours import get_current_utc_time, IST
 from config.system_settings import get_system_setting_int
@@ -89,23 +90,44 @@ class PaperTradingManager:
                 except Exception as ex:
                     logger.error(f"Error dispatching trade alert to {cid}: {ex}")
 
+        def _sync_alert_and_notify(
+            trade_obj: PaperTrade,
+            new_status: str,
+            banner_text: str,
+            fallback_msg: str,
+            update_history_status: bool = True
+        ):
+            if update_history_status and getattr(trade_obj, "alert_id", None):
+                hist = db.query(OptionMomentumHistory).filter(OptionMomentumHistory.id == trade_obj.alert_id).first()
+                if hist:
+                    # Preserve winning Plan A targets if Plan B expires/misses independently
+                    if not (trade_obj.plan_type == "PLAN_B" and new_status in ("EXPIRED", "MISSED") and hist.status in ("FILLED", "T1_HIT", "T2_HIT", "T3_HIT", "SL_HIT")):
+                        hist.status = new_status
+
+            msg_id = getattr(trade_obj, "telegram_message_id", None)
+            chat_target = getattr(trade_obj, "telegram_chat_id", None)
+            if msg_id and chat_target:
+                orig_text = ""
+                if getattr(trade_obj, "alert_id", None):
+                    hist = db.query(OptionMomentumHistory).filter(OptionMomentumHistory.id == trade_obj.alert_id).first()
+                    if hist and hist.telegram_message_text:
+                        orig_text = hist.telegram_message_text
+                if orig_text:
+                    edited = append_status_banner_to_alert(orig_text, banner_text)
+                    edit_telegram_alert(chat_target, msg_id, edited, fallback_reply=fallback_msg)
+                    if getattr(trade_obj, "alert_id", None):
+                        hist = db.query(OptionMomentumHistory).filter(OptionMomentumHistory.id == trade_obj.alert_id).first()
+                        if hist:
+                            hist.telegram_message_text = edited
+                else:
+                    send_telegram_alert(fallback_msg, chat_target, reply_to_message_id=msg_id)
+            else:
+                dispatch_alert(fallback_msg)
+
         # Check and process PENDING limit orders (Plan B)
         for p_trade in pending_trades:
             try:
                 now_u = get_current_utc_time()
-                entry_t = p_trade.entry_time if p_trade.entry_time else now_u
-                if entry_t.tzinfo is None:
-                    entry_t = entry_t.replace(tzinfo=timezone.utc)
-                elapsed_mins = (now_u - entry_t).total_seconds() / 60.0
-                timeout_mins = get_system_setting_int("limit_order_timeout_minutes", 45, db=db)
-
-                if elapsed_mins >= timeout_mins:
-                    p_trade.status = "EXPIRED"
-                    p_trade.exit_reason = "LIMIT_TIMEOUT_EXPIRED"
-                    p_trade.exit_time = now_u
-                    logger.info(f"Limit order expired for {p_trade.option_contract} after {elapsed_mins:.1f} mins.")
-                    continue
-
                 sym_clean = "NIFTY" if "NIFTY" in p_trade.symbol.upper() else ("BANKNIFTY" if "BANK" in p_trade.symbol.upper() else p_trade.symbol)
                 chain = self.chain_provider.get_full_chain(sym_clean)
                 digits = [int(p) for p in p_trade.option_contract.replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
@@ -117,17 +139,17 @@ class PaperTradingManager:
                         curr_ltp = contract["ce_ltp"] if opt_type == "CE" else contract["pe_ltp"]
                         break
 
-                if curr_ltp > 0:
-                    p_trade.current_price = curr_ltp
-                    limit_p = p_trade.pending_limit_price or p_trade.entry_price
-                    if curr_ltp <= limit_p:
-                        p_trade.status = "ACTIVE"
-                        p_trade.fill_price = curr_ltp
-                        p_trade.entry_price = limit_p
-                        p_trade.entry_time = now_u
-                        logger.info(f"Limit order filled for {p_trade.option_contract} at {curr_ltp:.2f} (Limit: {limit_p:.2f}).")
-                        dispatch_alert(f"🎯 *LIMIT ORDER FILLED*\n\nContract: `{p_trade.option_contract}`\nFill Price: ₹{curr_ltp:,.2f}\nStop Loss: ₹{p_trade.stop_loss:,.2f}\nTarget 1: ₹{p_trade.target_1:,.2f}")
-                        active_trades.append(p_trade)
+                transition = self.evaluate_pending_limit_trade(db, p_trade, curr_ltp, now_u)
+                if transition == "EXPIRED":
+                    fallback = f"⌛ *PLAN B LIMIT EXPIRED*\n\nContract: `{p_trade.option_contract}`\nLimit: ₹{p_trade.entry_price:,.2f} (not filled within timeout)"
+                    _sync_alert_and_notify(p_trade, "EXPIRED", f"⌛ *PLAN B LIMIT EXPIRED* (₹{p_trade.entry_price:,.2f} not reached before timeout)", fallback)
+                elif transition == "MISSED":
+                    fallback = f"🏃 *PLAN B MISSED MOVE*\n\nContract: `{p_trade.option_contract}`\nPrice reached T1 without pulling back to ₹{p_trade.entry_price:,.2f}"
+                    _sync_alert_and_notify(p_trade, "MISSED", f"🏃 *PLAN B MISSED* — Price reached Target 1 without pulling back to ₹{p_trade.entry_price:,.2f}", fallback)
+                elif transition == "FILLED":
+                    fallback = f"🎯 *PLAN B LIMIT FILLED*\n\nContract: `{p_trade.option_contract}`\nFill Price: ₹{curr_ltp:,.2f}\nStop Loss: ₹{p_trade.stop_loss:,.2f}\nTarget 1: ₹{p_trade.target_1:,.2f}"
+                    _sync_alert_and_notify(p_trade, "FILLED", f"🎯 *PLAN B LIMIT FILLED* @ ₹{curr_ltp:,.2f} (Limit ₹{p_trade.entry_price:,.2f})", fallback)
+                    active_trades.append(p_trade)
             except Exception as e:
                 logger.error(f"Error checking pending trade {p_trade.id}: {e}")
         db.commit()
@@ -189,69 +211,129 @@ class PaperTradingManager:
                     q = evt.get("qty", 0)
                     if ev_type == "T1_PARTIAL":
                         msg = (
-                            f"🎯 *TARGET 1 HIT (+30%)*\n\n"
+                            f"🎯 *TARGET 1 HIT ({trade.plan_type})*\n\n"
                             f"Contract: `{trade.option_contract}`\n"
-                            f"Booked 40% position ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
+                            f"Booked ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
                             f"Stop Loss moved to Break-even: ₹{trade.entry_price:.2f}\n"
                             f"Net P&L (Cumulative): *₹{trade.pnl:,.2f}*"
                         )
-                        dispatch_alert(msg)
+                        _sync_alert_and_notify(trade, "T1_HIT", f"🎯 *T1 HIT* ({trade.plan_type}) @ ₹{fill_p:.2f} | SL moved to BE", msg)
                     elif ev_type == "T2_PARTIAL":
                         msg = (
-                            f"🎯 *TARGET 2 HIT (+60%)*\n\n"
+                            f"🎯 *TARGET 2 HIT ({trade.plan_type})*\n\n"
                             f"Contract: `{trade.option_contract}`\n"
-                            f"Booked additional 30% position ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
+                            f"Booked ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
                             f"Stop Loss trailed to Target 1: ₹{trade.target_1:.2f}\n"
                             f"Net P&L (Cumulative): *₹{trade.pnl:,.2f}*"
                         )
-                        dispatch_alert(msg)
+                        _sync_alert_and_notify(trade, "T2_HIT", f"🎯 *T2 HIT* ({trade.plan_type}) @ ₹{fill_p:.2f} | SL trailed to T1", msg)
                     elif ev_type == "TP_EXIT":
                         msg = (
-                            f"🏆 *TARGET 3 HIT (+100%)*\n\n"
+                            f"🏆 *TARGET 3 HIT (+100%) ({trade.plan_type})*\n\n"
                             f"Contract: `{trade.option_contract}`\n"
                             f"Remaining position closed at Fill: ₹{fill_p:.2f}\n"
-                            f"Gross P&L: ₹{trade.gross_pnl:.2f}\n"
-                            f"Transaction Costs: ₹{trade.total_transaction_cost:.2f}\n"
-                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
-                            f"ROI: *{trade.roi}%*"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}* ({trade.realized_r:+.2f}R) | ROI: *{trade.roi}%*"
                         )
-                        dispatch_alert(msg)
+                        _sync_alert_and_notify(trade, "T3_HIT", f"🏆 *T3 HIT* ({trade.plan_type}) @ ₹{fill_p:.2f} | Net: ₹{trade.net_pnl:,.2f} ({trade.realized_r:+.2f}R)", msg)
                     elif ev_type in ["TIME_EXIT", "EOD_SQUAREOFF"]:
                         dur = (now_utc - (trade.entry_time.replace(tzinfo=timezone.utc) if trade.entry_time and trade.entry_time.tzinfo is None else trade.entry_time or now_utc)).total_seconds() / 60.0
                         msg = (
-                            f"⏱️ *{ev_type}*\n\n"
+                            f"⏱️ *{ev_type} ({trade.plan_type})*\n\n"
                             f"Contract: `{trade.option_contract}`\n"
-                            f"Closed Qty: `{q}` at Fill: ₹{fill_p:.2f}\n"
-                            f"Holding Duration: {dur:.1f} minutes\n"
-                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
-                            f"ROI: *{trade.roi}%*"
+                            f"Closed Qty: `{q}` at Fill: ₹{fill_p:.2f} ({dur:.1f}m)\n"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}* ({trade.realized_r:+.2f}R)"
                         )
-                        dispatch_alert(msg)
+                        _sync_alert_and_notify(trade, trade.outcome_status or ev_type, f"⏱️ *{ev_type}* ({trade.plan_type}) @ ₹{fill_p:.2f} | Net: ₹{trade.net_pnl:,.2f}", msg)
                     elif ev_type == "SL_EXIT":
                         logger.info(f"SL_EXIT for {trade.option_contract} at {fill_p:.2f}. Position closed.")
                         msg = (
-                            f"🛑 *STOP LOSS HIT*\n\n"
+                            f"🛑 *STOP LOSS HIT ({trade.plan_type})*\n\n"
                             f"Contract: `{trade.option_contract}`\n"
                             f"Position closed ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
                             f"Stop Loss Trigger: ₹{trade.stop_loss:.2f}\n"
-                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
-                            f"ROI: *{trade.roi}%*"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}* ({trade.realized_r:+.2f}R)"
                         )
-                        dispatch_alert(msg)
+                        _sync_alert_and_notify(trade, "SL_HIT", f"🛑 *SL HIT* ({trade.plan_type}) @ ₹{fill_p:.2f} | Net: ₹{trade.net_pnl:,.2f} ({trade.realized_r:+.2f}R)", msg)
                     elif ev_type == "TRAILED_SL_EXIT":
                         logger.info(f"TRAILED_SL_EXIT for {trade.option_contract} at {fill_p:.2f}. Position closed.")
                         msg = (
-                            f"🛡️ *TRAILED STOP LOSS HIT (PROFIT SECURED)*\n\n"
+                            f"🛡️ *TRAILED SL HIT ({trade.plan_type})*\n\n"
                             f"Contract: `{trade.option_contract}`\n"
                             f"Position closed ({q} Qty) at Fill: ₹{fill_p:.2f}\n"
-                            f"Trailed SL Trigger: ₹{trade.stop_loss:.2f}\n"
-                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}*\n"
-                            f"ROI: *{trade.roi}%*"
+                            f"Final Net P&L: *₹{trade.net_pnl:,.2f}* ({trade.realized_r:+.2f}R)"
                         )
-                        dispatch_alert(msg)
+                        _sync_alert_and_notify(trade, trade.outcome_status or "SL_HIT", f"🛡️ *TRAILED SL HIT* ({trade.plan_type}) @ ₹{fill_p:.2f} | Net: ₹{trade.net_pnl:,.2f}", msg)
 
             except Exception as e:
                 logger.error(f"Error updating paper trade {trade.id}: {e}")
+
+    def evaluate_pending_limit_trade(
+        self,
+        db: Session,
+        p_trade: PaperTrade,
+        curr_ltp: float,
+        now_utc: Optional[datetime] = None
+    ) -> Optional[str]:
+        """
+        Evaluates a PENDING Plan B limit trade against current LTP and timeout/missed-move rules.
+        Returns transition state ('EXPIRED', 'MISSED', 'FILLED') or None if still PENDING.
+        """
+        if p_trade.status != "PENDING":
+            return None
+
+        now_u = now_utc or get_current_utc_time()
+        entry_t = p_trade.entry_time if p_trade.entry_time else now_u
+        if entry_t.tzinfo is None:
+            entry_t = entry_t.replace(tzinfo=timezone.utc)
+        elapsed_mins = (now_u - entry_t).total_seconds() / 60.0
+        timeout_mins = get_system_setting_int("limit_order_timeout_minutes", 45, db=db)
+
+        if elapsed_mins >= timeout_mins:
+            p_trade.status = "EXPIRED"
+            p_trade.outcome_status = "EXPIRED"
+            p_trade.exit_reason = "LIMIT_TIMEOUT_EXPIRED"
+            p_trade.exit_time = now_u
+            logger.info(f"Limit order expired for {p_trade.option_contract} after {elapsed_mins:.1f} mins.")
+            return "EXPIRED"
+
+        if curr_ltp > 0:
+            p_trade.current_price = curr_ltp
+            limit_p = p_trade.pending_limit_price or p_trade.entry_price
+
+            # 1. Check fill first if price dropped to limit
+            if curr_ltp <= limit_p:
+                p_trade.status = "ACTIVE"
+                p_trade.outcome_status = "FILLED"
+                p_trade.fill_price = curr_ltp
+                p_trade.entry_price = limit_p
+                p_trade.entry_time = now_u
+                logger.info(f"Limit order filled for {p_trade.option_contract} at {curr_ltp:.2f} (Limit: {limit_p:.2f}).")
+                return "FILLED"
+
+            # 2. Check MISSED move: linked Plan A already hit T1 or current LTP reached Plan A's T1 without pullback
+            missed_trigger = False
+            if getattr(p_trade, "alert_id", None):
+                linked_a = db.query(PaperTrade).filter(
+                    PaperTrade.alert_id == p_trade.alert_id,
+                    PaperTrade.plan_type == "PLAN_A"
+                ).first()
+                if linked_a:
+                    if linked_a.partial_exit_1 or linked_a.outcome_status in ("T1_HIT", "T2_HIT", "T3_HIT"):
+                        missed_trigger = True
+                    elif linked_a.target_1 and curr_ltp >= linked_a.target_1:
+                        missed_trigger = True
+            elif p_trade.target_1 and curr_ltp >= p_trade.target_1:
+                missed_trigger = True
+
+            if missed_trigger:
+                p_trade.status = "MISSED"
+                p_trade.outcome_status = "MISSED"
+                p_trade.exit_reason = "MISSED_MOVE_T1_REACHED"
+                p_trade.exit_time = now_u
+                logger.info(f"Plan B MISSED for {p_trade.option_contract}: price reached target ({curr_ltp:.2f}) without pulling back to {limit_p:.2f}.")
+                return "MISSED"
+
+        return None
 
     def process_tick_exit_logic(
         self,
@@ -336,33 +418,39 @@ class PaperTradingManager:
             events.append(evt)
             return evt
 
+        def _finalize_close(reason_str: str, trigger_p: float):
+            trade.status = "CLOSED"
+            trade.exit_reason = reason_str
+            trade.exit_time = current_time
+            trade.exit_price = _calc_fill(trigger_p)
+            initial_inv = trade.entry_price * trade.initial_qty
+            trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+            risk_pts = trade.risk_points if getattr(trade, "risk_points", 0) and trade.risk_points > 0 else max(
+                1.0, abs((trade.entry_price or 0.0) - (trade.trailing_stop or trade.stop_loss or 0.0))
+            )
+            init_q = trade.initial_qty or 1
+            trade.realized_r = round((trade.net_pnl or 0.0) / (risk_pts * init_q), 2)
+
         # 2. EOD Auto-squareoff (Mandatory session close)
         if is_eod:
             _execute_slice(option_ltp, trade.qty, "EOD_SQUAREOFF")
-            trade.status = "CLOSED"
-            trade.exit_reason = "EOD_SQUAREOFF"
-            trade.exit_time = current_time
-            trade.exit_price = _calc_fill(option_ltp)
-            initial_inv = trade.entry_price * trade.initial_qty
-            trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+            _finalize_close("EOD_SQUAREOFF", option_ltp)
             return events
 
         # 3. Stop Loss Check (Conservative deterministic intrabar rule: SL evaluated before Targets)
         # If candle touches both SL and Target within the same bar, SL is executed first.
         if low_val <= trade.stop_loss:
             reason = "TRAILED_SL_EXIT" if trade.partial_exit_1 else "SL_EXIT"
+            if not trade.partial_exit_1:
+                trade.outcome_status = "SL_HIT"
             _execute_slice(trade.stop_loss, trade.qty, reason)
-            trade.status = "CLOSED"
-            trade.exit_reason = reason
-            trade.exit_time = current_time
-            trade.exit_price = _calc_fill(trade.stop_loss)
-            initial_inv = trade.entry_price * trade.initial_qty
-            trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+            _finalize_close(reason, trade.stop_loss)
             return events
 
         # 4. Target 1 Check (Book 40% initial_qty, Move SL to Break-even)
         if not trade.partial_exit_1 and trade.target_1 and high_val >= trade.target_1:
             trade.partial_exit_1 = True
+            trade.outcome_status = "T1_HIT"
             qty_t1 = int(trade.initial_qty * 0.40)
             if qty_t1 <= 0 or qty_t1 > trade.qty:
                 qty_t1 = trade.qty // 2
@@ -373,6 +461,7 @@ class PaperTradingManager:
         # 5. Target 2 Check (Book 30% initial_qty, Trail SL to Target 1)
         if trade.partial_exit_1 and not trade.partial_exit_2 and trade.target_2 and high_val >= trade.target_2:
             trade.partial_exit_2 = True
+            trade.outcome_status = "T2_HIT"
             qty_t2 = int(trade.initial_qty * 0.30)
             if qty_t2 <= 0 or qty_t2 > trade.qty:
                 qty_t2 = trade.qty // 2
@@ -382,13 +471,9 @@ class PaperTradingManager:
 
         # 6. Target 3 Check (Close remaining 30% position)
         if trade.partial_exit_2 and trade.target_3 and high_val >= trade.target_3:
+            trade.outcome_status = "T3_HIT"
             _execute_slice(trade.target_3, trade.qty, "TP_EXIT")
-            trade.status = "CLOSED"
-            trade.exit_reason = "TP_EXIT"
-            trade.exit_time = current_time
-            trade.exit_price = _calc_fill(trade.target_3)
-            initial_inv = trade.entry_price * trade.initial_qty
-            trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+            _finalize_close("TP_EXIT", trade.target_3)
             return events
 
         # 7. Dynamic ATR Trailing Stop updates (Allowed ONLY AFTER T1 has been reached)
@@ -423,12 +508,7 @@ class PaperTradingManager:
                     pass  # Let winning trend continue running to targets
                 else:
                     _execute_slice(option_ltp, trade.qty, "TIME_EXIT")
-                    trade.status = "CLOSED"
-                    trade.exit_reason = "TIME_EXIT"
-                    trade.exit_time = current_time
-                    trade.exit_price = _calc_fill(option_ltp)
-                    initial_inv = trade.entry_price * trade.initial_qty
-                    trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+                    _finalize_close("TIME_EXIT", option_ltp)
                     return events
 
         return events

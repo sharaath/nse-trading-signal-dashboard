@@ -95,6 +95,11 @@ class OptionMomentumHistory(Base):
     volume_unit = Column(String, default="contracts")
     spot_price = Column(Float)
     data_source = Column(String, default="live")
+    setup_type = Column(String, nullable=True)
+    status = Column(String, default="PENDING")  # PENDING, FILLED, MISSED, EXPIRED, SL_HIT, T1_HIT, T2_HIT, T3_HIT
+    telegram_chat_id = Column(String, nullable=True)
+    telegram_message_id = Column(Integer, nullable=True)
+    telegram_message_text = Column(String, nullable=True)
     audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -124,6 +129,13 @@ class PaperTrade(Base):
     entry_price = Column(Float)
     pending_limit_price = Column(Float, nullable=True)
     plan_type = Column(String, default="PLAN_A")  # PLAN_A, PLAN_B
+    alert_id = Column(Integer, index=True, nullable=True)
+    setup_type = Column(String, nullable=True)
+    outcome_status = Column(String, default="PENDING")  # PENDING, FILLED, MISSED, EXPIRED, SL_HIT, T1_HIT, T2_HIT, T3_HIT
+    risk_points = Column(Float, default=0.0)
+    realized_r = Column(Float, default=0.0)
+    telegram_chat_id = Column(String, nullable=True)
+    telegram_message_id = Column(Integer, nullable=True)
     current_price = Column(Float)
     stop_loss = Column(Float)
     target_1 = Column(Float)
@@ -203,6 +215,22 @@ class SystemSettings(Base):
     id = Column(Integer, primary_key=True, index=True)
     key = Column(String, unique=True, index=True)
     value = Column(String)
+
+class AlertCooldownState(Base):
+    __tablename__ = "alert_cooldown_states"
+
+    id = Column(Integer, primary_key=True, index=True)
+    contract = Column(String, unique=True, index=True)
+    last_alert_time = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    last_alert_price = Column(Float, default=0.0)
+
+class DailyAlertQuota(Base):
+    __tablename__ = "daily_alert_quotas"
+
+    id = Column(Integer, primary_key=True, index=True)
+    date_ist = Column(String, unique=True, index=True)
+    alert_count = Column(Integer, default=0)
+    last_global_alert_time = Column(DateTime(timezone=True), nullable=True)
 
 class ScanLog(Base):
     __tablename__ = "scan_logs"

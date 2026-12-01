@@ -9,11 +9,12 @@ from typing import Dict, Tuple, Optional, Any
 from sqlalchemy.orm import Session
 
 from db.database import SessionLocal
-from db.models import OptionMomentumHistory, PaperTrade
+from db.models import OptionMomentumHistory, PaperTrade, AlertCooldownState, DailyAlertQuota
 from db.instruments import get_lot_size
+from config.system_settings import get_system_setting_float, get_system_setting_int
 from signals.option_chain_provider import NSEOptionChainProvider
 from signals.option_momentum import OptionMomentumDetector
-from signals.option_trades import format_trade_plan_telegram_alert, TradePlan
+from signals.option_trades import format_trade_plan_telegram_alert, append_status_banner_to_alert, TradePlan
 from signals.market_hours import is_market_open, is_signal_allowed_hours, get_current_ist_time, get_current_utc_time
 from signals.providers import get_data_provider
 from signals.ict_smc import detect_liquidity_levels, check_liquidity_sweep, detect_swings, detect_mss_choch
@@ -117,81 +118,330 @@ def check_smart_money_oi_flow(chain_records: Dict[str, Any], strike: int, option
         logger.warning(f"Error checking Smart Money OI flow: {e}")
         return True, f"OI flow check error: {e}"
 
-# High-Conviction Filter Settings (Tuned for top 2-3 quality A+ setups per day)
+# Default fallbacks (overridden by config/system_settings)
 HIGH_CONVICTION_MIN_SCORE = 82.0
 MIN_RISK_REWARD_RATIO = 2.0
 STRIKE_COOLDOWN_MINUTES = 15
 GLOBAL_ALERT_COOLDOWN_SECONDS = 600   # 10 minutes spacing between alerts
-DAILY_ALERT_CAP = 3                   # Hard cap of 2 to 3 A+ trades per day
+DAILY_ALERT_CAP = 3                   # Hard cap per IST day
 
-ALERT_COOLDOWN_CACHE: Dict[str, Tuple[datetime, float]] = {}
-LAST_ALERT_TIMESTAMP: Optional[datetime] = None
-DAILY_ALERT_COUNT: int = 0
-CURRENT_ALERT_DATE: Optional[str] = None
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
-def is_recent_duplicate(contract: str, current_price: float, cooldown_minutes: int = STRIKE_COOLDOWN_MINUTES) -> bool:
-    global LAST_ALERT_TIMESTAMP, DAILY_ALERT_COUNT, CURRENT_ALERT_DATE
-    now = datetime.now(timezone.utc)
-    today_str = now.strftime("%Y-%m-%d")
+def is_recent_duplicate(
+    contract: str,
+    current_price: float,
+    cooldown_minutes: Optional[int] = None,
+    db: Optional[Session] = None
+) -> bool:
+    """
+    Database-backed cooldown & daily cap check (survives worker restarts).
+    Uses IST trading date for daily cap reset and UTC timestamps for intervals.
+    """
+    owns_db = False
+    if db is None:
+        db = SessionLocal()
+        owns_db = True
 
-    # Reset daily count on new date
-    if CURRENT_ALERT_DATE != today_str:
-        CURRENT_ALERT_DATE = today_str
-        DAILY_ALERT_COUNT = 0
+    try:
+        now_utc = get_current_utc_time()
+        today_ist_str = now_utc.astimezone(IST).strftime("%Y-%m-%d")
 
-    if DAILY_ALERT_COUNT >= DAILY_ALERT_CAP:
-        logger.info(f"Daily high-conviction alert cap ({DAILY_ALERT_CAP}) reached for today. Skipping {contract}.")
-        return True
+        daily_cap = get_system_setting_int("daily_alert_cap", DAILY_ALERT_CAP, db=db)
+        global_cd_secs = get_system_setting_int("global_alert_cooldown_seconds", GLOBAL_ALERT_COOLDOWN_SECONDS, db=db)
+        strike_cd_mins = cooldown_minutes if cooldown_minutes is not None else get_system_setting_int("strike_cooldown_minutes", STRIKE_COOLDOWN_MINUTES, db=db)
 
-    # Global spacing: At least 10 minutes between any two alerts
-    if LAST_ALERT_TIMESTAMP:
-        elapsed = (now - LAST_ALERT_TIMESTAMP).total_seconds()
-        if elapsed < GLOBAL_ALERT_COOLDOWN_SECONDS:
-            logger.info(f"Global alert cooldown active ({int(elapsed)}s / {GLOBAL_ALERT_COOLDOWN_SECONDS}s). Skipping {contract}.")
-            return True
-
-    if contract in ALERT_COOLDOWN_CACHE:
-        last_time, last_price = ALERT_COOLDOWN_CACHE[contract]
-        # Skip if within strike cooldown
-        if (now - last_time).total_seconds() < (cooldown_minutes * 60):
-            price_change = abs(current_price - last_price) / last_price if last_price > 0 else 0
-            if price_change < 0.06:
+        quota = db.query(DailyAlertQuota).filter(DailyAlertQuota.date_ist == today_ist_str).first()
+        if quota:
+            if (quota.alert_count or 0) >= daily_cap:
+                logger.info(f"Daily high-conviction alert cap ({daily_cap}) reached for {today_ist_str}. Skipping {contract}.")
                 return True
+            last_global = _ensure_utc(quota.last_global_alert_time)
+            if last_global is not None:
+                elapsed = (now_utc - last_global).total_seconds()
+                if elapsed < global_cd_secs:
+                    logger.info(f"Global alert cooldown active ({int(elapsed)}s / {global_cd_secs}s). Skipping {contract}.")
+                    return True
 
-    return False
+        cd_row = db.query(AlertCooldownState).filter(AlertCooldownState.contract == contract).first()
+        if cd_row and cd_row.last_alert_time is not None:
+            last_time = _ensure_utc(cd_row.last_alert_time)
+            last_price = float(cd_row.last_alert_price or 0.0)
+            if (now_utc - last_time).total_seconds() < (strike_cd_mins * 60):
+                price_change = abs(current_price - last_price) / last_price if last_price > 0 else 0.0
+                if price_change < 0.06:
+                    return True
+        return False
+    finally:
+        if owns_db:
+            db.close()
 
-def record_alert_dispatched(contract: str, current_price: float):
-    global LAST_ALERT_TIMESTAMP, DAILY_ALERT_COUNT
-    now = datetime.now(timezone.utc)
-    LAST_ALERT_TIMESTAMP = now
-    DAILY_ALERT_COUNT += 1
-    ALERT_COOLDOWN_CACHE[contract] = (now, current_price)
-    logger.info(f"High-conviction alert dispatched for {contract}. Daily count: {DAILY_ALERT_COUNT}/{DAILY_ALERT_CAP}")
+def record_alert_dispatched(contract: str, current_price: float, db: Optional[Session] = None):
+    """Persists contract cooldown timestamp/price and daily quota count in DB."""
+    owns_db = False
+    if db is None:
+        db = SessionLocal()
+        owns_db = True
 
-def send_telegram_alert(message: str, chat_id: str):
+    try:
+        now_utc = get_current_utc_time()
+        today_ist_str = now_utc.astimezone(IST).strftime("%Y-%m-%d")
+        daily_cap = get_system_setting_int("daily_alert_cap", DAILY_ALERT_CAP, db=db)
+
+        quota = db.query(DailyAlertQuota).filter(DailyAlertQuota.date_ist == today_ist_str).first()
+        if not quota:
+            quota = DailyAlertQuota(date_ist=today_ist_str, alert_count=1, last_global_alert_time=now_utc)
+            db.add(quota)
+        else:
+            quota.alert_count = (quota.alert_count or 0) + 1
+            quota.last_global_alert_time = now_utc
+
+        cd_row = db.query(AlertCooldownState).filter(AlertCooldownState.contract == contract).first()
+        if not cd_row:
+            cd_row = AlertCooldownState(contract=contract, last_alert_time=now_utc, last_alert_price=current_price)
+            db.add(cd_row)
+        else:
+            cd_row.last_alert_time = now_utc
+            cd_row.last_alert_price = current_price
+
+        db.commit()
+        logger.info(f"High-conviction alert persisted for {contract}. Daily count: {quota.alert_count}/{daily_cap}")
+    finally:
+        if owns_db:
+            db.close()
+
+def _post_telegram_api(method: str, payload: Dict[str, Any]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Low-level Telegram Bot API POST helper returning (ok, parsed_json, error_description)."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
-        logger.info("Telegram Token not configured. Option momentum alert skipped.")
-        return
+        return False, None, "Telegram Token not configured"
+
     import json
     import urllib.request
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
+    import urllib.error
+
+    url = f"https://api.telegram.org/bot{token}/{method}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
-            response.read()
-    except Exception as e:
-        logger.warning(f"Error sending markdown alert, attempting plain text fallback: {e}")
+            body = response.read().decode("utf-8", errors="ignore")
+            parsed = json.loads(body) if body else {}
+            if parsed.get("ok"):
+                return True, parsed, ""
+            return False, parsed, str(parsed.get("description", "Unknown Telegram API error"))
+    except urllib.error.HTTPError as he:
+        err_body = ""
         try:
-            payload_plain = {"chat_id": chat_id, "text": message.replace("*", "").replace("`", "").replace("_", "")}
-            data_plain = json.dumps(payload_plain).encode("utf-8")
-            req_plain = urllib.request.Request(url, data=data_plain, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req_plain, timeout=10) as response:
-                response.read()
-        except Exception as ex:
-            logger.error(f"Error sending fallback Telegram alert: {ex}")
+            err_body = he.read().decode("utf-8", errors="ignore")
+            err_json = json.loads(err_body)
+            desc = str(err_json.get("description", err_body))
+        except Exception:
+            desc = err_body or str(he)
+        return False, None, desc
+    except Exception as ex:
+        return False, None, str(ex)
+
+def send_telegram_alert(message: str, chat_id: str, reply_to_message_id: Optional[int] = None) -> Optional[int]:
+    """
+    Sends a Telegram message (with plain-text fallback on Markdown errors)
+    and returns the Telegram message_id if available.
+    """
+    if not os.environ.get("TELEGRAM_BOT_TOKEN"):
+        logger.info("Telegram Token not configured. Option momentum alert skipped.")
+        return None
+
+    payload: Dict[str, Any] = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
+    if reply_to_message_id is not None:
+        payload["reply_to_message_id"] = reply_to_message_id
+
+    ok, parsed, err = _post_telegram_api("sendMessage", payload)
+    if ok and parsed:
+        return int(parsed.get("result", {}).get("message_id")) if parsed.get("result", {}).get("message_id") else None
+
+    logger.warning(f"Error sending markdown alert, attempting plain text fallback: {err}")
+    payload_plain: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": message.replace("*", "").replace("`", "").replace("_", "")
+    }
+    if reply_to_message_id is not None:
+        payload_plain["reply_to_message_id"] = reply_to_message_id
+
+    ok_plain, parsed_plain, err_plain = _post_telegram_api("sendMessage", payload_plain)
+    if ok_plain and parsed_plain:
+        return int(parsed_plain.get("result", {}).get("message_id")) if parsed_plain.get("result", {}).get("message_id") else None
+
+    logger.error(f"Error sending fallback Telegram alert: {err_plain}")
+    return None
+
+def edit_telegram_alert(
+    chat_id: str,
+    message_id: int,
+    new_message: str,
+    fallback_reply: Optional[str] = None
+) -> Optional[int]:
+    """
+    Edits an existing Telegram alert via editMessageText.
+    - Handles 'message is not modified' gracefully without crashing or replying.
+    - Retries plain text if Markdown fails.
+    - Falls back to sending a short reply to the original message if editing fails.
+    """
+    if not os.environ.get("TELEGRAM_BOT_TOKEN") or not chat_id or not message_id:
+        return None
+
+    payload = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "text": new_message,
+        "parse_mode": "Markdown"
+    }
+    ok, _, err = _post_telegram_api("editMessageText", payload)
+    if ok:
+        return int(message_id)
+
+    if "message is not modified" in err.lower():
+        logger.debug(f"Telegram message {message_id} already up-to-date ('message is not modified').")
+        return int(message_id)
+
+    # Attempt plain-text edit if Markdown formatting failed
+    payload_plain = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "text": new_message.replace("*", "").replace("`", "").replace("_", "")
+    }
+    ok_plain, _, err_plain = _post_telegram_api("editMessageText", payload_plain)
+    if ok_plain:
+        return int(message_id)
+    if "message is not modified" in err_plain.lower():
+        return int(message_id)
+
+    logger.warning(f"Telegram editMessageText failed for message {message_id} ({err_plain}); sending short reply instead.")
+    reply_text = fallback_reply or "📢 Status Update: trade status updated."
+    return send_telegram_alert(reply_text, chat_id, reply_to_message_id=int(message_id))
+
+def create_dual_paper_trades_for_alert(
+    db: Session,
+    history_entry: OptionMomentumHistory,
+    trade_plan: TradePlan,
+    current_ltp: float,
+    data_source: str = "live"
+) -> Tuple[Optional[PaperTrade], Optional[PaperTrade]]:
+    """
+    Creates BOTH a Plan A (Market + configurable slippage) and Plan B (Pending Limit)
+    PaperTrade linked by alert_id = history_entry.id so fill rates and performance can be compared fairly.
+    """
+    sym_code = "^NSEI" if history_entry.symbol == "NIFTY" else ("^NSEBANK" if history_entry.symbol == "BANKNIFTY" else history_entry.symbol)
+    dir_code = "BUY_CALL" if history_entry.option_type == "CE" else "BUY_PUT"
+    now_utc = get_current_utc_time()
+
+    # 1. Create PLAN_A trade with configurable slippage (default 0.5% of LTP)
+    plan_a_trade = None
+    existing_a = db.query(PaperTrade).filter(
+        PaperTrade.option_contract == history_entry.contract,
+        PaperTrade.plan_type == "PLAN_A",
+        PaperTrade.status == "ACTIVE"
+    ).first()
+
+    if not existing_a:
+        pa = trade_plan.plan_a
+        slip_pct = get_system_setting_float("plan_a_slippage_pct", 0.5, db=db)
+        slip_amt = round(pa.entry_price * (slip_pct / 100.0), 2)
+        fill_p = round(pa.entry_price + slip_amt, 2)
+
+        t1_a = pa.t1_price if pa.t1_price > 0 else (pa.targets[0].target_price if pa.targets else round(pa.entry_price * 1.15, 2))
+        t2_a = pa.t2_price if pa.t2_price > 0 else (pa.targets[1].target_price if len(pa.targets) > 1 else round(pa.entry_price * 1.30, 2))
+        t3_a = pa.t3_price if pa.t3_price > 0 else (pa.targets[2].target_price if len(pa.targets) > 2 else round(pa.entry_price * 1.50, 2))
+
+        plan_a_trade = PaperTrade(
+            symbol=sym_code,
+            direction=dir_code,
+            option_contract=history_entry.contract,
+            qty=pa.total_quantity,
+            initial_qty=pa.total_quantity,
+            entry_price=fill_p,
+            fill_price=fill_p,
+            signal_price=pa.entry_price,
+            slippage_pct=slip_pct,
+            slippage_amount=slip_amt,
+            pending_limit_price=None,
+            plan_type="PLAN_A",
+            alert_id=history_entry.id,
+            setup_type=trade_plan.setup_name,
+            outcome_status="FILLED",
+            risk_points=pa.risk_points,
+            current_price=current_ltp,
+            stop_loss=pa.stop_loss,
+            target_1=t1_a,
+            target_2=t2_a,
+            target_3=t3_a,
+            trailing_stop=pa.stop_loss,
+            status="ACTIVE",
+            signal_score=trade_plan.score,
+            confidence=80.0,
+            trade_quality_score=trade_plan.score,
+            reason=trade_plan.rationale,
+            system_mode="PAPER",
+            data_source=data_source,
+            max_holding_time_minutes=25,
+            entry_time=now_utc
+        )
+        db.add(plan_a_trade)
+
+    # 2. Create PLAN_B trade (PENDING limit) whenever plan_b exists
+    plan_b_trade = None
+    if trade_plan.plan_b is not None:
+        existing_b = db.query(PaperTrade).filter(
+            PaperTrade.option_contract == history_entry.contract,
+            PaperTrade.plan_type == "PLAN_B",
+            PaperTrade.status.in_(["ACTIVE", "PENDING"])
+        ).first()
+        if not existing_b:
+            pb = trade_plan.plan_b
+            t1_b = pb.t1_price if pb.t1_price > 0 else (pb.targets[0].target_price if pb.targets else round(pb.entry_price * 1.15, 2))
+            t2_b = pb.t2_price if pb.t2_price > 0 else (pb.targets[1].target_price if len(pb.targets) > 1 else round(pb.entry_price * 1.30, 2))
+            t3_b = pb.t3_price if pb.t3_price > 0 else (pb.targets[2].target_price if len(pb.targets) > 2 else round(pb.entry_price * 1.50, 2))
+            timeout_mins = get_system_setting_int("limit_order_timeout_minutes", 45, db=db)
+
+            plan_b_trade = PaperTrade(
+                symbol=sym_code,
+                direction=dir_code,
+                option_contract=history_entry.contract,
+                qty=pb.total_quantity,
+                initial_qty=pb.total_quantity,
+                entry_price=pb.entry_price,
+                signal_price=current_ltp,
+                pending_limit_price=pb.entry_price,
+                plan_type="PLAN_B",
+                alert_id=history_entry.id,
+                setup_type=trade_plan.setup_name,
+                outcome_status="PENDING",
+                risk_points=pb.risk_points,
+                current_price=current_ltp,
+                stop_loss=pb.stop_loss,
+                target_1=t1_b,
+                target_2=t2_b,
+                target_3=t3_b,
+                trailing_stop=pb.stop_loss,
+                status="PENDING",
+                signal_score=trade_plan.score,
+                confidence=80.0,
+                trade_quality_score=trade_plan.score,
+                reason=trade_plan.rationale,
+                system_mode="PAPER",
+                data_source=data_source,
+                max_holding_time_minutes=timeout_mins,
+                entry_time=now_utc
+            )
+            db.add(plan_b_trade)
+
+    db.commit()
+    if plan_a_trade:
+        db.refresh(plan_a_trade)
+    if plan_b_trade:
+        db.refresh(plan_b_trade)
+    return plan_a_trade, plan_b_trade
 
 def run_option_momentum_scan():
     ist_now = get_current_ist_time()
@@ -229,12 +479,14 @@ def run_option_momentum_scan():
                 contract_key = alert["contract"]
                 current_price = alert["new_premium"]
 
-                # High-Conviction A+ Setup Filter
+                # High-Conviction A+ Setup Filter (thresholds read from config/system_settings)
+                min_score = get_system_setting_float("high_conviction_min_score", HIGH_CONVICTION_MIN_SCORE, db=db)
+                min_rr = get_system_setting_float("min_option_alert_rr", MIN_RISK_REWARD_RATIO, db=db)
                 trade_score = alert.get("trade_score", 0.0)
                 rr_val = alert.get("risk_reward", 0.0)
-                if trade_score < HIGH_CONVICTION_MIN_SCORE:
+                if trade_score < min_score:
                     continue
-                if rr_val < MIN_RISK_REWARD_RATIO:
+                if rr_val < min_rr:
                     continue
 
                 # Safely validate instrument lot size
@@ -244,8 +496,8 @@ def run_option_momentum_scan():
                     logger.warning(f"Skipping contract {contract_key}: {ex}")
                     continue
 
-                # Check de-duplication & rate limits (20 min strike cooldown, 10 min global cooldown, 4/day cap)
-                if is_recent_duplicate(contract_key, current_price, cooldown_minutes=STRIKE_COOLDOWN_MINUTES):
+                # Check DB-backed de-duplication & rate limits (survives restarts)
+                if is_recent_duplicate(contract_key, current_price, db=db):
                     continue
 
                 # Enforce Spot Structural Confluence (ICT/SMC Sweep or MSS alignment)
@@ -265,6 +517,28 @@ def run_option_momentum_scan():
                     logger.info(f"Skipping {contract_key}: Smart money OI filter failed -> {oi_reason}")
                     continue
 
+                # Update any previous open Telegram alert for the same contract before sending the new one
+                prior_alerts = db.query(OptionMomentumHistory).filter(
+                    OptionMomentumHistory.contract == alert["contract"],
+                    OptionMomentumHistory.telegram_message_id != None,
+                    OptionMomentumHistory.status.in_(["PENDING", "FILLED", "T1_HIT", "T2_HIT"])
+                ).all()
+                for prior in prior_alerts:
+                    if prior.telegram_chat_id and prior.telegram_message_id and prior.telegram_message_text:
+                        superseded_text = append_status_banner_to_alert(
+                            prior.telegram_message_text,
+                            f"🔄 *UPDATED / SUPERSEDED* at ₹{current_price:,.2f} (new alert issued)."
+                        )
+                        edit_telegram_alert(
+                            prior.telegram_chat_id,
+                            prior.telegram_message_id,
+                            superseded_text,
+                            fallback_reply=f"🔄 New alert issued for `{alert['contract']}` @ ₹{current_price:,.2f}."
+                        )
+
+                trade_plan: Optional[TradePlan] = alert.get("trade_plan")
+                setup_type_val = alert.get("setup_type") or (trade_plan.setup_name if trade_plan else "MOMENTUM_BREAKOUT_SURGE")
+
                 # Save entry in DB with timezone-aware UTC and 1m / day change separated
                 history_entry = OptionMomentumHistory(
                     symbol=alert["symbol"],
@@ -281,92 +555,27 @@ def run_option_momentum_scan():
                     volume_unit=alert.get("volume_unit", "contracts"),
                     spot_price=alert["spot_price"],
                     data_source=alert.get("data_source", "live"),
+                    setup_type=setup_type_val,
+                    status="FILLED" if (trade_plan and trade_plan.plan_b is None) else "PENDING",
                     timestamp=get_current_utc_time()
                 )
                 db.add(history_entry)
                 db.commit()
+                db.refresh(history_entry)
 
-                # Open paper trade tracking: Plan B starts PENDING at limit price; Plan A starts ACTIVE at market
-                trade_plan: Optional[TradePlan] = alert.get("trade_plan")
-                active_trade = db.query(PaperTrade).filter(
-                    PaperTrade.option_contract == alert["contract"],
-                    PaperTrade.status.in_(["ACTIVE", "PENDING"])
-                ).first()
+                # Create BOTH Plan A (market + slippage) and Plan B (pending limit) PaperTrades linked by alert_id
+                plan_a_trade = None
+                plan_b_trade = None
+                if trade_plan:
+                    plan_a_trade, plan_b_trade = create_dual_paper_trades_for_alert(
+                        db=db,
+                        history_entry=history_entry,
+                        trade_plan=trade_plan,
+                        current_ltp=current_price,
+                        data_source=alert.get("data_source", "live")
+                    )
 
-                if not active_trade and trade_plan:
-                    sym_code = "^NSEI" if alert["symbol"] == "NIFTY" else ("^NSEBANK" if alert["symbol"] == "BANKNIFTY" else alert["symbol"])
-                    dir_code = "BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT"
-
-                    if trade_plan.plan_b is not None:
-                        pb = trade_plan.plan_b
-                        t1_pt = pb.targets[0].target_price if len(pb.targets) > 0 else pb.entry_price * 1.15
-                        t2_pt = pb.targets[1].target_price if len(pb.targets) > 1 else pb.entry_price * 1.30
-                        t3_pt = pb.targets[2].target_price if len(pb.targets) > 2 else pb.entry_price * 1.50
-
-                        trade_entry = PaperTrade(
-                            symbol=sym_code,
-                            direction=dir_code,
-                            option_contract=alert["contract"],
-                            qty=pb.total_quantity,
-                            initial_qty=pb.total_quantity,
-                            entry_price=pb.entry_price,
-                            pending_limit_price=pb.entry_price,
-                            plan_type="PLAN_B",
-                            current_price=alert["new_premium"],
-                            stop_loss=pb.stop_loss,
-                            target_1=t1_pt,
-                            target_2=t2_pt,
-                            target_3=t3_pt,
-                            trailing_stop=pb.stop_loss,
-                            status="PENDING",
-                            signal_score=trade_plan.score,
-                            confidence=80.0,
-                            trade_quality_score=trade_plan.score,
-                            reason=trade_plan.rationale,
-                            system_mode="PAPER",
-                            data_source=alert.get("data_source", "live"),
-                            max_holding_time_minutes=45,
-                            entry_time=get_current_utc_time()
-                        )
-                        db.add(trade_entry)
-                        db.commit()
-                        logger.info(f"Created PENDING Plan B PaperTrade for {alert['contract']} at limit ₹{pb.entry_price:.2f}.")
-                    else:
-                        pa = trade_plan.plan_a
-                        t1_pt = pa.targets[0].target_price if len(pa.targets) > 0 else pa.entry_price * 1.15
-                        t2_pt = pa.targets[1].target_price if len(pa.targets) > 1 else pa.entry_price * 1.30
-                        t3_pt = pa.targets[2].target_price if len(pa.targets) > 2 else pa.entry_price * 1.50
-
-                        trade_entry = PaperTrade(
-                            symbol=sym_code,
-                            direction=dir_code,
-                            option_contract=alert["contract"],
-                            qty=pa.total_quantity,
-                            initial_qty=pa.total_quantity,
-                            entry_price=pa.entry_price,
-                            pending_limit_price=None,
-                            plan_type="PLAN_A",
-                            current_price=alert["new_premium"],
-                            stop_loss=pa.stop_loss,
-                            target_1=t1_pt,
-                            target_2=t2_pt,
-                            target_3=t3_pt,
-                            trailing_stop=pa.stop_loss,
-                            status="ACTIVE",
-                            signal_score=trade_plan.score,
-                            confidence=80.0,
-                            trade_quality_score=trade_plan.score,
-                            reason=trade_plan.rationale,
-                            system_mode="PAPER",
-                            data_source=alert.get("data_source", "live"),
-                            max_holding_time_minutes=25,
-                            entry_time=get_current_utc_time()
-                        )
-                        db.add(trade_entry)
-                        db.commit()
-                        logger.info(f"Opened ACTIVE Plan A PaperTrade for {alert['contract']} at market ₹{pa.entry_price:.2f}.")
-
-                logger.info(f"OPTION TRADE SIGNAL ({alert.get('data_source')}): {alert['contract']} | Setup: {alert.get('setup_type')} | Price: ₹{current_price:.2f}")
+                logger.info(f"OPTION TRADE SIGNAL ({alert.get('data_source')}): {alert['contract']} | Setup: {setup_type_val} | Price: ₹{current_price:.2f}")
 
                 # Dispatch Telegram alert ONLY for authentic live market data sources
                 if alert.get("data_source") != "live":
@@ -375,8 +584,19 @@ def run_option_momentum_scan():
 
                 if chat_id and trade_plan:
                     msg = format_trade_plan_telegram_alert(trade_plan)
-                    send_telegram_alert(msg, chat_id)
-                    record_alert_dispatched(contract_key, current_price)
+                    msg_id = send_telegram_alert(msg, chat_id)
+                    if msg_id:
+                        history_entry.telegram_message_id = msg_id
+                        history_entry.telegram_chat_id = chat_id
+                        history_entry.telegram_message_text = msg
+                        if plan_a_trade:
+                            plan_a_trade.telegram_message_id = msg_id
+                            plan_a_trade.telegram_chat_id = chat_id
+                        if plan_b_trade:
+                            plan_b_trade.telegram_message_id = msg_id
+                            plan_b_trade.telegram_chat_id = chat_id
+                        db.commit()
+                    record_alert_dispatched(contract_key, current_price, db=db)
     except Exception as e:
         logger.error(f"Error executing option momentum scan: {e}")
     finally:

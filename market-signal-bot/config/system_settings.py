@@ -13,6 +13,14 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "oi_buildup_min_volume": "5000",
     "limit_order_timeout_minutes": "45",
 
+    # Phase 2: Tracking, Slippage & Persistent Cooldowns
+    "plan_a_slippage_pct": "0.5",
+    "strike_cooldown_minutes": "15",
+    "global_alert_cooldown_seconds": "600",
+    "daily_alert_cap": "3",
+    "high_conviction_min_score": "82.0",
+    "min_option_alert_rr": "2.0",
+
     # Risk & Session limits
     "max_daily_loss": "5000",
     "max_daily_trades": "3",
