@@ -10,6 +10,7 @@ from typing import Dict, Any, Optional, List
 from signals.providers.base import MarketDataProvider
 from signals.providers.realtime_provider import GLOBAL_MARKET_CACHE
 from signals.providers.angelone_rate_limiter import ANGEL_RATE_LIMITER, RUNTIME_TELEMETRY
+from signals.market_hours import IST
 from config.system_settings import get_system_setting_float
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,11 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     logger.info("Existing Angel One token appears expired. Performing auto-refresh...")
                     if self.refresh_session():
                         clean_jwt = self.jwt_token.replace("Bearer ", "").strip()
+
+            if os.environ.get("DISABLE_API_WEBSOCKET", "false").lower() == "true":
+                self.websocket_connected = True
+                logger.info("DISABLE_API_WEBSOCKET is set; skipping startup LTP seeding & WebSocket in this process.")
+                return
 
             # Seed initial ticks from live broker LTP so cache is populated immediately on startup
             try:
@@ -449,6 +455,7 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             return pd.DataFrame()
 
         symbol_clean = symbol.upper().replace("^", "")
+        candle_exch = "NSE"
         if "NSEI" in symbol_clean or "NIFTY50" in symbol_clean or symbol_clean == "NIFTY":
             token = "99926000"
             base_price = 24205.30
@@ -457,6 +464,7 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             base_price = 52120.50
         elif "BSESN" in symbol_clean or "SENSEX" in symbol_clean:
             token = "99919000"
+            candle_exch = "BSE"
             base_price = 79150.20
         else:
             token = "99926000"
@@ -481,15 +489,20 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     if cached and (now_mono - cached[0]) < cache_ttl:
                         return cached[1].copy()
 
-                now = datetime.now(timezone.utc)
-                from_date = now - timedelta(days=5)
+                lookback_days = 5
+                if isinstance(period, str) and period.endswith("d") and period[:-1].isdigit():
+                    lookback_days = max(1, int(period[:-1]))
+
+                # Angel One getCandleData expects fromdate/todate formatted strictly in IST
+                now_ist = datetime.now(timezone.utc).astimezone(IST)
+                from_ist = now_ist - timedelta(days=lookback_days)
 
                 params = {
-                    "exchange": "NSE",
+                    "exchange": candle_exch,
                     "symboltoken": token,
                     "interval": angel_interval,
-                    "fromdate": from_date.strftime("%Y-%m-%d %H:%M"),
-                    "todate": now.strftime("%Y-%m-%d %H:%M")
+                    "fromdate": from_ist.strftime("%Y-%m-%d %H:%M"),
+                    "todate": now_ist.strftime("%Y-%m-%d %H:%M")
                 }
                 res = ANGEL_RATE_LIMITER.call(self.smart_client.getCandleData, params)
                 if isinstance(res, dict) and (res.get("errorCode") == "AG8001" or res.get("message") == "Invalid Token"):
@@ -509,6 +522,14 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             except Exception as e:
                 logger.error(f"Error querying Angel One getCandleData: {e}")
                 RUNTIME_TELEMETRY.record_error("AngelOne_getCandleData", str(e))
+                with self._candle_cache_lock:
+                    cached = self._candle_cache.get(cache_key)
+                    if cached and (time.monotonic() - cached[0]) < 300.0:
+                        return cached[1].copy()
+
+            # In live PAPER/LIVE mode with SmartConnect connected, never emit fake 24205.3 simulation prices
+            if self._should_connect_live() and os.environ.get("SYSTEM_MODE", "PAPER").upper() != "SIMULATION":
+                return pd.DataFrame()
 
         # Fallback simulation series for testing
         freq_map = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h"}
@@ -559,14 +580,15 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                 if cached and (now_mono - cached[0]) < cache_ttl:
                     return cached[1].copy()
 
-            now = datetime.now(timezone.utc)
-            from_dt = now - timedelta(minutes=max(60, lookback_minutes))
+            # Angel One getCandleData expects fromdate/todate formatted strictly in IST
+            now_ist = datetime.now(timezone.utc).astimezone(IST)
+            from_ist = now_ist - timedelta(minutes=max(60, lookback_minutes))
             params = {
                 "exchange": exchange,
                 "symboltoken": str(symboltoken),
                 "interval": angel_interval,
-                "fromdate": from_dt.strftime("%Y-%m-%d %H:%M"),
-                "todate": now.strftime("%Y-%m-%d %H:%M"),
+                "fromdate": from_ist.strftime("%Y-%m-%d %H:%M"),
+                "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
             }
             res = ANGEL_RATE_LIMITER.call(self.smart_client.getCandleData, params)
             if isinstance(res, dict) and (res.get("errorCode") == "AG8001" or res.get("message") == "Invalid Token"):

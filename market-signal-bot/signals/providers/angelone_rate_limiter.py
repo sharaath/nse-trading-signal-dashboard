@@ -186,6 +186,13 @@ class SmartAPIRateLimiter:
             cutoff = now_epoch - self.window_seconds
             active_ts = [float(t) for t in ts_list if float(t) > cutoff and float(t) <= now_epoch + 1.0]
 
+            # Smooth minimum inter-call spacing (avoids sub-100ms HTTP bursts tripping broker limit)
+            min_spacing = (self.window_seconds / float(limit)) * 0.9 if limit > 1 else self.window_seconds
+            if active_ts and (now_epoch - max(active_ts)) < min_spacing:
+                wait_secs = max(0.015, (max(active_ts) + min_spacing) - now_epoch)
+                db.rollback()
+                return wait_secs
+
             if len(active_ts) < limit:
                 active_ts.append(now_epoch)
                 row.recent_timestamps = json.dumps(active_ts)
@@ -268,27 +275,31 @@ class SmartAPIRateLimiter:
         return False
 
     def call(self, func: Callable, *args, max_calls_override: Optional[int] = None, **kwargs) -> Any:
-        """Executes a SmartAPI REST method through the shared rate limiter with single retry on rate-limit."""
+        """Executes a SmartAPI REST method through the shared rate limiter with backoff retry on rate-limit."""
+        retry_delays = [1.5, 2.5]
         self.wait_for_slot(max_calls_override=max_calls_override)
-        try:
-            res = func(*args, **kwargs)
-            if self._is_rate_limit_response(res):
-                logger.warning(f"Angel One rate limit response detected ({res}); backing off 1.0s and retrying once.")
-                RUNTIME_TELEMETRY.record_error("SmartAPI_RateLimit", str(res))
-                time.sleep(1.0)
-                self.wait_for_slot(max_calls_override=max_calls_override)
+        for attempt in range(len(retry_delays) + 1):
+            try:
                 res = func(*args, **kwargs)
-            return res
-        except Exception as exc:
-            err_msg = str(exc)
-            if "exceeding access rate" in err_msg.lower() or "429" in err_msg:
-                logger.warning(f"Angel One rate limit exception ({err_msg}); backing off 1.0s and retrying once.")
-                RUNTIME_TELEMETRY.record_error("SmartAPI_RateLimit", err_msg)
-                time.sleep(1.0)
-                self.wait_for_slot(max_calls_override=max_calls_override)
-                return func(*args, **kwargs)
-            RUNTIME_TELEMETRY.record_error("SmartAPI", err_msg)
-            raise
+                if self._is_rate_limit_response(res) and attempt < len(retry_delays):
+                    delay = retry_delays[attempt]
+                    logger.warning(f"Angel One rate limit response detected ({res}); backing off {delay}s and retrying.")
+                    RUNTIME_TELEMETRY.record_error("SmartAPI_RateLimit", str(res))
+                    time.sleep(delay)
+                    self.wait_for_slot(max_calls_override=max_calls_override)
+                    continue
+                return res
+            except Exception as exc:
+                err_msg = str(exc)
+                if ("exceeding access rate" in err_msg.lower() or "429" in err_msg) and attempt < len(retry_delays):
+                    delay = retry_delays[attempt]
+                    logger.warning(f"Angel One rate limit exception ({err_msg}); backing off {delay}s and retrying.")
+                    RUNTIME_TELEMETRY.record_error("SmartAPI_RateLimit", err_msg)
+                    time.sleep(delay)
+                    self.wait_for_slot(max_calls_override=max_calls_override)
+                    continue
+                RUNTIME_TELEMETRY.record_error("SmartAPI", err_msg)
+                raise
 
 
 ANGEL_RATE_LIMITER = SmartAPIRateLimiter(max_calls_per_sec=3.0, window_seconds=1.0, use_shared_db=True)

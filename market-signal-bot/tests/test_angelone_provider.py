@@ -102,3 +102,39 @@ def test_angel_generate_session_validation():
         
     with pytest.raises(ValueError):
         generate_angel_session("key", "code", "", "TOTPKEY")
+
+
+def test_angelone_get_history_uses_ist_bse_and_no_fake_live_fallback():
+    from datetime import datetime, timezone
+    with patch.dict(os.environ, {
+        "ANGEL_API_KEY": "test_api_key",
+        "ANGEL_CLIENT_CODE": "A12345",
+        "ANGEL_JWT_TOKEN": "test_jwt",
+        "ANGEL_FEED_TOKEN": "test_feed",
+        "SYSTEM_MODE": "SIMULATION",
+    }):
+        provider = AngelOneMarketDataProvider()
+        mock_smart = MagicMock()
+        mock_smart.getCandleData.return_value = {
+            "status": True,
+            "data": [["2026-12-03T12:45:00+05:30", 79150.0, 79200.0, 79100.0, 79180.0, 0]]
+        }
+        provider.smart_client = mock_smart
+
+        fixed_utc = datetime(2026, 12, 3, 7, 15, 0, tzinfo=timezone.utc)  # 12:45 IST
+        with patch("signals.providers.angelone_provider.datetime") as mock_dt:
+            mock_dt.now.return_value = fixed_utc
+            df_sensex = provider.get_history("^BSESN", interval="15m", period="5d")
+
+        assert len(df_sensex) == 1
+        call_params = mock_smart.getCandleData.call_args[0][0]
+        assert call_params["exchange"] == "BSE"
+        assert call_params["todate"] == "2026-12-03 12:45"
+        assert call_params["fromdate"] == "2026-11-28 12:45"
+
+        # In live PAPER mode, failed getCandleData must NOT return fake 24205.3 synthetic candles
+        with patch.dict(os.environ, {"SYSTEM_MODE": "PAPER"}):
+            with patch.object(provider, "_should_connect_live", return_value=True):
+                mock_smart.getCandleData.side_effect = RuntimeError("rate limit")
+                df_fail = provider.get_history("^NSEI", interval="15m", period="5d")
+                assert df_fail.empty

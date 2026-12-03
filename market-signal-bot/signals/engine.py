@@ -209,9 +209,9 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
     close_price = float(df.iloc[-1]['Close'])
 
     # 2. Multi-Timeframe Retrieval using the active provider to guarantee consistency
-    # 4H/1H Higher Timeframe for Trend Bias
-    df_4h = provider.get_history(symbol if symbol else "^NSEI", interval="1h", period="15d") # Fallback to 1h if 4h is restricted
+    # 4H/1H Higher Timeframe for Trend Bias (reuse single 1h fetch cleanly)
     df_1h = provider.get_history(symbol if symbol else "^NSEI", interval="1h", period="15d")
+    df_4h = df_1h
     
     # Standardize Column Headers
     for temp_df in [df_4h, df_1h]:

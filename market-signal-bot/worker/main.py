@@ -716,6 +716,8 @@ def run_market_scan():
             
         if "DATA QUALITY FAILURE" in analysis['reason'] or provider_src == "DATA UNAVAILABLE":
             sig = "HOLD"
+            if not analysis.get("reject_reason"):
+                analysis["reject_reason"] = analysis.get("reason")
             analysis['reason'] = "DATA UNAVAILABLE — NO TRADE SIGNAL"
             
         # Record Scan cycle
