@@ -97,6 +97,7 @@ class OptionMomentumHistory(Base):
     spot_price = Column(Float)
     data_source = Column(String, default="live")
     setup_type = Column(String, nullable=True)
+    setup_source = Column(String, nullable=True)  # ONE_MIN_SPIKE | DAY_CHANGE_SCAN
     status = Column(String, default="PENDING")  # PENDING, FILLED, MISSED, EXPIRED, SL_HIT, T1_HIT, T2_HIT, T3_HIT
     telegram_chat_id = Column(String, nullable=True)
     telegram_message_id = Column(Integer, nullable=True)
@@ -203,6 +204,7 @@ class PaperTrade(Base):
     data_gap_count = Column(Integer, default=0)
     data_gap_warned = Column(Boolean, default=False)
     trade_events = Column(String, nullable=True)
+    setup_source = Column(String, nullable=True)  # ONE_MIN_SPIKE | DAY_CHANGE_SCAN
     strategy_version = Column(String, default="v3.1")
     audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, PHANTOM_LIMIT_FILL, SIMULATED_DATA, OFF_HOURS_TEST, BAD_TICK_EXIT
 

@@ -1305,7 +1305,7 @@ def get_analytics_breakdown(
     ]
     plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version)
     if not trades:
-        return {"setups": {}, "setup_types": {}, "plan_comparison": plan_comparison, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
+        return {"setups": {}, "setup_types": {}, "setup_sources": {}, "plan_comparison": plan_comparison, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
 
     def _r_stats(matched_list):
         win_c = sum(1 for t in matched_list if (t.net_pnl or 0.0) > 0)
@@ -1328,6 +1328,14 @@ def get_analytics_breakdown(
         matched_st = [t for t in trades if t.setup_type == stype]
         if matched_st:
             setup_types_breakdown[stype] = _r_stats(matched_st)
+
+    # Named setup_source breakdown (ONE_MIN_SPIKE vs DAY_CHANGE_SCAN)
+    setup_sources_breakdown = {}
+    distinct_sources = sorted({t.setup_source for t in trades if getattr(t, "setup_source", None)})
+    for ssrc in distinct_sources:
+        matched_ss = [t for t in trades if getattr(t, "setup_source", None) == ssrc]
+        if matched_ss:
+            setup_sources_breakdown[ssrc] = _r_stats(matched_ss)
 
     # Strategy Setups Breakdown
     setup_breakdown = dict(setup_types_breakdown)
@@ -1411,6 +1419,7 @@ def get_analytics_breakdown(
     return {
         "setups": setup_breakdown,
         "setup_types": setup_types_breakdown,
+        "setup_sources": setup_sources_breakdown,
         "plan_comparison": plan_comparison,
         "signal_quality": score_breakdown,
         "ml_probability": ml_breakdown,
@@ -1450,7 +1459,12 @@ def get_analytics_report(
     rep += "\n## Best Setup Breakdowns\n"
     for k, v in breakdown.get("setups", {}).items():
         rep += f"- **{k}**: {v['count']} trades | Win Rate: {v['win_rate']}% | Net: ₹{v['net_pnl']:.2f}\n"
-        
+
+    if breakdown.get("setup_sources"):
+        rep += "\n## Setup Sources\n"
+        for k, v in breakdown.get("setup_sources", {}).items():
+            rep += f"- **{k}**: {v['count']} trades | Win Rate: {v['win_rate']}% | Avg R: {v['avg_r']}R | Net: ₹{v['net_pnl']:.2f}\n"
+
     return {"status": "success", "report": rep}
 
 if __name__ == "__main__":

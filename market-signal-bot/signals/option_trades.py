@@ -80,6 +80,7 @@ class TradePlan(BaseModel):
     day_pct_change: float
     one_min_pct_change: float
     setup_name: str
+    setup_source: Optional[str] = None
     rationale: str
     plan_a: ExecutionPlan
     plan_b: Optional[ExecutionPlan] = None
@@ -383,7 +384,7 @@ def format_trade_plan_telegram_alert(plan: TradePlan) -> str:
         "",
         f"*Contract:* `{plan.contract}` ({opt_emoji})",
         f"*Current Market Price (LTP):* *₹{plan.current_ltp:,.2f}* ({pct_str})",
-        f"*Setup Identified:* `{setup_clean}` | *Mode:* `{plan.pullback_mode}` | *Ver:* `{plan.strategy_version}`",
+        f"*Setup Identified:* `{setup_clean}`" + (f" | *Source:* `{plan.setup_source}`" if plan.setup_source else "") + f" | *Mode:* `{plan.pullback_mode}` | *Ver:* `{plan.strategy_version}`",
         f"📍 *Spot Price:* ₹{plan.spot_price:,.2f}",
         f"*Setup Score:* {plan.score:.0f}/100",
     ]
@@ -540,7 +541,8 @@ class OptionTradePredictor:
         iv_warning: Optional[str] = None,
         spot_df: Optional[pd.DataFrame] = None,
         spot_trend_aligned: Optional[bool] = None,
-        spot_adx: Optional[float] = None
+        spot_adx: Optional[float] = None,
+        setup_source: Optional[str] = None
     ) -> TradePlan:
         """
         Creates a complete TradePlan with Plan A and Plan B calculated separately.
@@ -575,6 +577,8 @@ class OptionTradePredictor:
         sl_max_cap_pct = get_system_setting_float("option_sl_max_cap_pct", 12.0, db=db)
         strong_adx_thresh = get_system_setting_float("adx_strong_trend_threshold", 25.0, db=db)
         strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
+        min_spike_thresh = get_system_setting_float("spike_min_pct_change", 4.0, db=db)
+        resolved_source = setup_source or ("ONE_MIN_SPIKE" if one_min_pct_change >= min_spike_thresh else "DAY_CHANGE_SCAN")
 
         ext_pct, ext_atr, opt_vwap = compute_option_extension(ltp, option_candles)
         adx_val = float(spot_adx) if spot_adx is not None else (calculate_adx(spot_df, 14) if spot_df is not None else 0.0)
@@ -795,6 +799,7 @@ class OptionTradePredictor:
             day_pct_change=day_pct_change,
             one_min_pct_change=one_min_pct_change,
             setup_name=setup_name,
+            setup_source=resolved_source,
             rationale=rationale,
             plan_a=plan_a,
             plan_b=plan_b,

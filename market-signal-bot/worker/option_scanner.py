@@ -380,6 +380,7 @@ def create_dual_paper_trades_for_alert(
     dir_code = "BUY_CALL" if history_entry.option_type == "CE" else "BUY_PUT"
     now_utc = get_current_utc_time()
     strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
+    setup_src = getattr(trade_plan, "setup_source", None) or getattr(history_entry, "setup_source", None)
     ext_pct = getattr(trade_plan, "extension_pct", None)
     ext_atr = getattr(trade_plan, "extension_atr", None)
 
@@ -416,6 +417,7 @@ def create_dual_paper_trades_for_alert(
             plan_type="PLAN_A",
             alert_id=history_entry.id,
             setup_type=trade_plan.setup_name,
+            setup_source=setup_src,
             outcome_status="FILLED",
             risk_points=pa.risk_points,
             current_price=current_ltp,
@@ -466,6 +468,7 @@ def create_dual_paper_trades_for_alert(
                 plan_type="PLAN_B",
                 alert_id=history_entry.id,
                 setup_type=trade_plan.setup_name,
+                setup_source=setup_src,
                 outcome_status="PENDING",
                 risk_points=pb.risk_points,
                 current_price=current_ltp,
@@ -648,6 +651,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                 # Re-enrich TradePlan with option 1m candles + confirmed spot trend alignment when available
                 opt_df_1m = None
                 trade_plan: Optional[TradePlan] = alert.get("trade_plan")
+                setup_source_val = alert.get("setup_source") or (getattr(trade_plan, "setup_source", None) if trade_plan else None)
                 if hasattr(data_provider, "get_contract_candles") and alert.get("symboltoken"):
                     opt_df_1m = data_provider.get_contract_candles("NFO", str(alert["symboltoken"]), interval="1m")
                     if opt_df_1m is not None and not opt_df_1m.empty and len(opt_df_1m) >= 3:
@@ -670,6 +674,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                             spot_df=chain.get("_spot_df"),
                             spot_trend_aligned=True,
                             spot_adx=chain.get("_spot_adx"),
+                            setup_source=setup_source_val,
                         )
                 elif trade_plan is not None and chain.get("_spot_adx") is not None:
                     # Ensure trend_aligned=True + spot ADX adaptive mode reflected even without 1m option candles
@@ -691,6 +696,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         spot_df=chain.get("_spot_df"),
                         spot_trend_aligned=True,
                         spot_adx=chain.get("_spot_adx"),
+                        setup_source=setup_source_val,
                     )
 
                 if trade_plan is not None:
@@ -733,6 +739,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         )
 
                 setup_type_val = (trade_plan.setup_name if trade_plan else None) or alert.get("setup_type") or "MOMENTUM_BREAKOUT_SURGE"
+                final_setup_source = (getattr(trade_plan, "setup_source", None) if trade_plan else None) or setup_source_val
 
                 # Save entry in DB with timezone-aware UTC and Phase 3 metadata
                 history_entry = OptionMomentumHistory(
@@ -751,6 +758,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     spot_price=alert["spot_price"],
                     data_source=effective_data_source,
                     setup_type=setup_type_val,
+                    setup_source=final_setup_source,
                     status="FILLED" if (trade_plan and trade_plan.plan_b is None) else "PENDING",
                     strategy_version=strategy_ver,
                     dte=alert.get("dte"),

@@ -73,6 +73,31 @@ def build_daily_v3_summary(
     data_gaps = sum(int(getattr(t, "data_gap_count", 0) or 0) for t in today_trades)
     errors = int(runtime_errors) if runtime_errors is not None else RUNTIME_TELEMETRY.get_error_count(date_str)
 
+    # Per-setup_source breakdown (ONE_MIN_SPIKE vs DAY_CHANGE_SCAN; unattributed legacy/null ignored unless present)
+    setup_sources: Dict[str, Dict[str, Any]] = {}
+    for src_name in sorted(
+        {
+            s for s in (
+                [getattr(a, "setup_source", None) for a in today_alerts]
+                + [getattr(t, "setup_source", None) for t in today_trades]
+            ) if s
+        }
+    ):
+        src_alerts = [a for a in today_alerts if getattr(a, "setup_source", None) == src_name]
+        src_exec = [t for t in executed_trades if getattr(t, "setup_source", None) == src_name]
+        src_closed = [t for t in closed_trades if getattr(t, "setup_source", None) == src_name]
+        src_wins = sum(1 for t in src_closed if (t.net_pnl or 0.0) > 0)
+        src_losses = sum(1 for t in src_closed if (t.net_pnl or 0.0) <= 0)
+        src_pnl = round(sum(float(t.net_pnl or 0.0) for t in src_closed), 2)
+        setup_sources[src_name] = {
+            "alerts_sent": len(src_alerts),
+            "trades": len(src_exec),
+            "closed_trades": len(src_closed),
+            "wins": src_wins,
+            "losses": src_losses,
+            "net_pnl": src_pnl,
+        }
+
     metrics = {
         "date_ist": date_str,
         "strategy_version": strategy_version,
@@ -84,6 +109,7 @@ def build_daily_v3_summary(
         "net_pnl": net_pnl,
         "data_gaps": data_gaps,
         "errors": errors,
+        "setup_sources": setup_sources,
     }
 
     msg_lines = [
@@ -97,6 +123,14 @@ def build_daily_v3_summary(
         f"• *Data Gaps (>30s):* `{metrics['data_gaps']}`",
         f"• *Errors:* `{metrics['errors']}`",
     ]
+    if setup_sources:
+        msg_lines.append("")
+        msg_lines.append("*By Setup Source:*")
+        for src_name, sdata in setup_sources.items():
+            msg_lines.append(
+                f"• `{src_name}`: Alerts `{sdata['alerts_sent']}` | Trades `{sdata['trades']}` "
+                f"(`{sdata['wins']}W/{sdata['losses']}L`) | Net `₹{sdata['net_pnl']:+,.2f}`"
+            )
     return "\n".join(msg_lines), metrics
 
 

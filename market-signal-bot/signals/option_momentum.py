@@ -394,6 +394,7 @@ class OptionMomentumDetector:
                         spot_df=spot_df,
                         spot_trend_aligned=spot_trend_aligned,
                         spot_adx=spot_adx,
+                        setup_source="ONE_MIN_SPIKE",
                     )
 
                     alert = {
@@ -424,6 +425,7 @@ class OptionMomentumDetector:
                         "extension_pct": trade_plan.extension_pct,
                         "extension_atr": trade_plan.extension_atr,
                         "strategy_version": strategy_ver,
+                        "setup_source": "ONE_MIN_SPIKE",
                         # TradePlan object
                         "trade_plan": trade_plan,
                         # Flat compatibility fields
@@ -571,6 +573,7 @@ class OptionMomentumDetector:
                     spot_df=spot_df,
                     spot_trend_aligned=spot_trend_aligned,
                     spot_adx=spot_adx,
+                    setup_source="DAY_CHANGE_SCAN",
                 )
 
                 if trade_plan.score >= 75.0:
@@ -604,6 +607,7 @@ class OptionMomentumDetector:
                         "extension_pct": trade_plan.extension_pct,
                         "extension_atr": trade_plan.extension_atr,
                         "strategy_version": strategy_ver,
+                        "setup_source": "DAY_CHANGE_SCAN",
                         "trade_plan": trade_plan,
                         "setup_type": trade_plan.setup_name,
                         "entry_point": trade_plan.plan_a.entry_price,

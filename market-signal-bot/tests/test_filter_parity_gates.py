@@ -443,3 +443,100 @@ def test_all_gates_parity_on_worker_main_run_market_scan(test_db, gate):
         assert len(blocked) >= 1
         assert blocked[-1].signal == "HOLD"
         assert blocked[-1].rejection_reason
+
+
+def test_setup_source_tracking_alerts_trades_analytics_and_daily_summary(test_db):
+    from api.main import get_analytics_breakdown
+    from signals.option_trades import format_trade_plan_telegram_alert
+    from worker.daily_summary import build_daily_v3_summary
+    from worker.option_scanner import create_dual_paper_trades_for_alert
+
+    in_hours_ist = datetime(2026, 12, 4, 10, 30, 0, tzinfo=IST)
+    now_utc = in_hours_ist.astimezone(timezone.utc)
+    exp_0_str = in_hours_ist.date().strftime("%d-%b-%Y")
+
+    # 1. detect_momentum assigns setup_source="ONE_MIN_SPIKE"
+    det = OptionMomentumDetector(min_pct_change=4.0, strikes_around_atm=3)
+    snap1 = {
+        "provider": "nse", "volume_unit": "contracts", "data_source": "live",
+        "records": {"underlyingValue": 25800.0, "expiryDates": [exp_0_str], "data": [
+            {"strikePrice": 25800, "CE": {"lastPrice": 150.0, "openInterest": 25000, "changeinOpenInterest": 1000, "totalTradedVolume": 10000, "pChange": 5.0}}
+        ]},
+    }
+    snap2 = {
+        "provider": "nse", "volume_unit": "contracts", "data_source": "live",
+        "records": {"underlyingValue": 25800.0, "expiryDates": [exp_0_str], "data": [
+            {"strikePrice": 25800, "CE": {"lastPrice": 180.0, "openInterest": 28000, "changeinOpenInterest": 3000, "totalTradedVolume": 16000, "pChange": 15.0}}
+        ]},
+    }
+    assert det.detect_momentum(snap1, symbol="NIFTY", db=test_db) == []
+    spike_alerts = det.detect_momentum(snap2, symbol="NIFTY", db=test_db)
+    assert len(spike_alerts) == 1
+    assert spike_alerts[0]["setup_source"] == "ONE_MIN_SPIKE"
+    assert spike_alerts[0]["trade_plan"].setup_source == "ONE_MIN_SPIKE"
+    msg_spike = format_trade_plan_telegram_alert(spike_alerts[0]["trade_plan"])
+    assert "ONE_MIN_SPIKE" in msg_spike
+
+    # 2. scan_active_setups assigns setup_source="DAY_CHANGE_SCAN"
+    day_alerts = det.scan_active_setups(snap2, symbol="NIFTY", db=test_db)
+    assert len(day_alerts) == 1
+    assert day_alerts[0]["setup_source"] == "DAY_CHANGE_SCAN"
+    assert day_alerts[0]["trade_plan"].setup_source == "DAY_CHANGE_SCAN"
+    msg_day = format_trade_plan_telegram_alert(day_alerts[0]["trade_plan"])
+    assert "DAY_CHANGE_SCAN" in msg_day
+
+    # 3. Persisting alert + dual PaperTrades preserves setup_source (and leaves legacy rows None)
+    legacy_hist = OptionMomentumHistory(
+        symbol="NIFTY", strike=25700, option_type="CE", contract="NIFTY 25700 CE",
+        old_premium=100.0, new_premium=120.0, pct_change=0.0, oi_change=1000, volume=5000,
+        spot_price=25800.0, data_source="live", strategy_version="v3", timestamp=now_utc,
+    )
+    h_spike = OptionMomentumHistory(
+        symbol="NIFTY", strike=25800, option_type="CE", contract="NIFTY 25800 CE",
+        old_premium=150.0, new_premium=180.0, pct_change=20.0, oi_change=3000, volume=16000,
+        spot_price=25800.0, data_source="live", setup_type="MOMENTUM_BREAKOUT_SURGE",
+        setup_source="ONE_MIN_SPIKE", strategy_version="v3.1", timestamp=now_utc,
+    )
+    h_day = OptionMomentumHistory(
+        symbol="NIFTY", strike=25850, option_type="CE", contract="NIFTY 25850 CE",
+        old_premium=140.0, new_premium=170.0, pct_change=0.0, day_pct_change=21.4, oi_change=2000, volume=12000,
+        spot_price=25800.0, data_source="live", setup_type="MOMENTUM_BREAKOUT_SURGE",
+        setup_source="DAY_CHANGE_SCAN", strategy_version="v3.1", timestamp=now_utc,
+    )
+    test_db.add_all([legacy_hist, h_spike, h_day])
+    test_db.commit()
+    assert legacy_hist.setup_source is None
+
+    with patch("signals.option_gates.resolve_execution_gate", return_value=(True, "live", "IN_MARKET_HOURS")):
+        pa_s, pb_s = create_dual_paper_trades_for_alert(test_db, h_spike, spike_alerts[0]["trade_plan"], 180.0, "live")
+        pa_d, pb_d = create_dual_paper_trades_for_alert(test_db, h_day, day_alerts[0]["trade_plan"], 170.0, "live")
+    assert pa_s.setup_source == "ONE_MIN_SPIKE" and pb_s.setup_source == "ONE_MIN_SPIKE"
+    assert pa_d.setup_source == "DAY_CHANGE_SCAN" and pb_d.setup_source == "DAY_CHANGE_SCAN"
+
+    # Close trades to verify analytics breakdown & 15:45 daily summary by setup_source
+    pa_s.status = "CLOSED"
+    pa_s.net_pnl = 1200.0
+    pa_s.realized_r = 2.0
+    pa_s.exit_time = now_utc + timedelta(minutes=5)
+    pa_d.status = "CLOSED"
+    pa_d.net_pnl = -450.0
+    pa_d.realized_r = -1.0
+    pa_d.exit_time = now_utc + timedelta(minutes=6)
+    test_db.commit()
+
+    bd = get_analytics_breakdown(test_db, strategy_version="v3.1")
+    assert bd["setup_sources"]["ONE_MIN_SPIKE"]["count"] == 1
+    assert bd["setup_sources"]["ONE_MIN_SPIKE"]["net_pnl"] == 1200.0
+    assert bd["setup_sources"]["DAY_CHANGE_SCAN"]["count"] == 1
+    assert bd["setup_sources"]["DAY_CHANGE_SCAN"]["net_pnl"] == -450.0
+
+    summary_msg, summary_metrics = build_daily_v3_summary(
+        test_db, target_date_ist=in_hours_ist.date(), strategy_version="v3.1", runtime_errors=0
+    )
+    assert summary_metrics["setup_sources"]["ONE_MIN_SPIKE"]["alerts_sent"] == 1
+    assert summary_metrics["setup_sources"]["ONE_MIN_SPIKE"]["net_pnl"] == 1200.0
+    assert summary_metrics["setup_sources"]["DAY_CHANGE_SCAN"]["alerts_sent"] == 1
+    assert summary_metrics["setup_sources"]["DAY_CHANGE_SCAN"]["net_pnl"] == -450.0
+    assert "By Setup Source:" in summary_msg
+    assert "ONE_MIN_SPIKE" in summary_msg
+    assert "DAY_CHANGE_SCAN" in summary_msg
