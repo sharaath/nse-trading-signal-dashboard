@@ -1049,12 +1049,13 @@ def health(db: Session = Depends(get_db)):
 def _is_trade_excluded(t: PaperTrade, include_simulated: bool = False, strategy_version: Optional[str] = None) -> bool:
     """
     Filters PaperTrade rows for analytics:
-    - Always excludes phantom limit fills, off-hours test rows, and bad near-zero tick exits.
+    - Always excludes phantom limit fills, off-hours test rows, bad near-zero tick exits,
+      and audited bug rows (MAX_PREMIUM_BUG, STALE_SPOT_DATA_BUG).
     - Excludes simulated/synthetic/test rows by default unless include_simulated=True.
-    - Optionally filters by strategy_version (e.g., 'v3').
+    - Optionally filters by strategy_version (e.g., 'v3', 'v3.1').
     """
     flag = t.audit_flag or ""
-    if any(bad in flag for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT")):
+    if any(bad in flag for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG")):
         return True
     src = (t.data_source or "").lower()
     if src == "test":

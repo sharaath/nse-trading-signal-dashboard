@@ -363,6 +363,13 @@ def create_dual_paper_trades_for_alert(
         logger.info(f"Blocking PaperTrade creation for non-live/simulated alert: {history_entry.contract} ({data_source})")
         return None, None
 
+    max_premium = get_system_setting_float("max_premium", 600.0, db=db)
+    plan_a_entry = float(trade_plan.plan_a.entry_price) if (trade_plan and getattr(trade_plan, "plan_a", None)) else 0.0
+    check_price = max(float(current_ltp or 0.0), float(getattr(history_entry, "new_premium", 0.0) or 0.0), plan_a_entry)
+    if max_premium > 0 and check_price > max_premium:
+        logger.info(f"Blocking PaperTrade creation for {history_entry.contract}: premium ₹{check_price:.2f} > max_premium ₹{max_premium:.2f}")
+        return None, None
+
     allowed_exec, resolved_source, gate_reason = resolve_execution_gate(
         explicit_test_flag=explicit_test_flag,
         data_source=data_source
@@ -524,6 +531,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
     symbols_to_scan = ["NIFTY", "BANKNIFTY"]
     data_provider = get_data_provider()
     strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
+    max_premium = get_system_setting_float("max_premium", 600.0, db=db)
 
     try:
         for symbol in symbols_to_scan:
@@ -551,7 +559,10 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
 
             for alert in all_alerts:
                 contract_key = alert["contract"]
-                current_price = alert["new_premium"]
+                current_price = float(alert["new_premium"])
+                if max_premium > 0 and current_price > max_premium:
+                    logger.info(f"Skipping {contract_key}: premium ₹{current_price:.2f} > max_premium ₹{max_premium:.2f}")
+                    continue
                 raw_alert_source = str(alert.get("data_source", raw_source)).lower()
                 if raw_alert_source in ("simulated", "synthetic", "fallback", "offline"):
                     logger.info(f"Skipping non-live simulated signal for {contract_key}.")

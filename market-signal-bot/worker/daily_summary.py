@@ -21,7 +21,7 @@ def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> bool:
     flag = audit_flag or ""
-    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA")):
+    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG")):
         return False
     if (data_source or "").lower() in ("simulated", "synthetic", "test", "fallback", "offline"):
         return False

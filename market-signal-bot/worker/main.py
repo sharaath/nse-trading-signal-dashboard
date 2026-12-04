@@ -32,7 +32,7 @@ from signals.market_hours import (
     get_current_ist_time,
     resolve_execution_gate,
 )
-from config.system_settings import get_system_setting_str
+from config.system_settings import get_system_setting_str, get_system_setting_float
 from signals.market_structure import MarketStructureMonitor
 
 import logging
@@ -869,6 +869,11 @@ def run_market_scan():
             opt_t3 = float(analysis.get('target3', 0.0))
             
             if opt_contract == "N/A" or opt_entry <= 0:
+                continue
+
+            max_premium = get_system_setting_float("max_premium", 600.0, db=db)
+            if max_premium > 0 and opt_entry > max_premium:
+                logger.info(f"Skipping PaperTrade & alert for {opt_contract}: option_entry ₹{opt_entry:.2f} > max_premium ₹{max_premium:.2f}")
                 continue
 
             dup = db.query(PaperTrade).filter(PaperTrade.symbol == symbol, PaperTrade.status == "ACTIVE").first()

@@ -455,6 +455,8 @@ class OptionMomentumDetector:
         source_volume_unit = option_chain.get("volume_unit") or (
             "quantity" if option_chain.get("provider") == "angelone" else "contracts"
         )
+        max_premium = get_system_setting_float("max_premium", 600.0, db=db)
+        min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
 
         setups: List[Dict[str, Any]] = []
         for row in data_rows:
@@ -474,9 +476,11 @@ class OptionMomentumDetector:
                 raw_volume = int(opt_data.get("totalTradedVolume", 0))
                 volume = normalize_volume_to_contracts(raw_volume, symbol, source_volume_unit)
                 pct_chg = float(opt_data.get("pChange", 0.0))
-                min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
 
                 if last_price <= 5.0:
+                    continue
+                if max_premium > 0 and last_price > max_premium:
+                    logger.debug(f"Skipping {symbol} {strike} {opt_type}: premium ₹{last_price:.2f} > max_premium ₹{max_premium:.2f}")
                     continue
                 if volume > 0 and volume < 1000 and oi < min_oi:
                     continue

@@ -330,3 +330,184 @@ def test_slippage_r_and_analytics_live_only_toggle(test_db):
     # Check breakdown also respects toggle & strategy_version
     bd_v3 = get_analytics_breakdown(test_db, strategy_version="v3")
     assert bd_v3["plan_comparison"]["PLAN_A"]["closed_count"] == 2
+
+
+def test_max_premium_enforced_across_all_alert_and_paper_trade_paths(test_db):
+    """Regression test reproducing alerts 371 (BANKNIFTY 64000 CE @ 1402.30) and 372 (BANKNIFTY 64100 CE @ 1370.35)."""
+    from worker.option_scanner import run_option_momentum_scan
+    from worker.main import run_market_scan
+    from db.models import DataQuality
+
+    in_hours_ist = datetime(2026, 12, 4, 11, 0, 0, tzinfo=IST)
+
+    # 1. scan_active_setups rejects both expensive contracts (> max_premium 600.0) while allowing <= 600
+    detector = OptionMomentumDetector(min_pct_change=4.0, strikes_around_atm=3)
+    chain = {
+        "provider": "nse",
+        "volume_unit": "contracts",
+        "data_source": "live",
+        "records": {
+            "underlyingValue": 64300.0,
+            "data": [
+                {"strikePrice": 64000, "CE": {"lastPrice": 1402.30, "openInterest": 50000, "changeinOpenInterest": 210, "totalTradedVolume": 83424, "pChange": 53.81}},
+                {"strikePrice": 64100, "CE": {"lastPrice": 1370.35, "openInterest": 50000, "changeinOpenInterest": 0, "totalTradedVolume": 13176, "pChange": 57.87}},
+                {"strikePrice": 64500, "CE": {"lastPrice": 450.00, "openInterest": 50000, "changeinOpenInterest": 1500, "totalTradedVolume": 20000, "pChange": 18.0}},
+            ],
+        },
+    }
+    setups = detector.scan_active_setups(chain, symbol="BANKNIFTY", db=test_db)
+    assert all(s["new_premium"] <= 600.0 for s in setups)
+    assert not any(s["contract"] in ("BANKNIFTY 64000 CE", "BANKNIFTY 64100 CE") for s in setups)
+
+    # 2. create_dual_paper_trades_for_alert blocks > max_premium even when called directly
+    predictor = OptionTradePredictor()
+    for strike, ltp, day_pct in [(64000, 1402.30, 53.81), (64100, 1370.35, 57.87)]:
+        contract = f"BANKNIFTY {strike} CE"
+        plan = predictor.generate_trade_plan(
+            contract_name=contract, current_ltp=ltp, old_ltp=900.0,
+            one_min_pct_change=0.0, day_pct_change=day_pct, oi_change=1000, volume=20000,
+            spot_price=64300.0, lots=1, db=test_db,
+        )
+        hist = OptionMomentumHistory(
+            symbol="BANKNIFTY", strike=strike, option_type="CE", contract=contract,
+            old_premium=900.0, new_premium=ltp, pct_change=0.0, day_pct_change=day_pct,
+            oi_change=1000, volume=20000, spot_price=64300.0, data_source="live",
+        )
+        test_db.add(hist)
+        test_db.commit()
+        test_db.refresh(hist)
+        with patch("worker.option_scanner.resolve_execution_gate", return_value=(True, "live", "IN_MARKET_HOURS")):
+            pa, pb = create_dual_paper_trades_for_alert(test_db, hist, plan, current_ltp=ltp, data_source="live")
+        assert pa is None and pb is None
+
+    # Clear test history rows before end-to-end scanner assertion
+    test_db.query(OptionMomentumHistory).delete()
+    test_db.commit()
+
+    # 3. run_option_momentum_scan drops > max_premium alerts from any detector before DB/Telegram/PaperTrade
+    injected_alerts = [
+        {
+            "symbol": "BANKNIFTY", "strike": 64000, "option_type": "CE", "contract": "BANKNIFTY 64000 CE",
+            "old_premium": 911.71, "new_premium": 1402.30, "pct_change": 0.0, "day_pct_change": 53.81,
+            "oi_change": 210, "volume": 83424, "interval_volume": 83424, "spot_price": 64296.4,
+            "data_source": "live", "risk_reward": 2.9, "trade_score": 85.0,
+        },
+        {
+            "symbol": "BANKNIFTY", "strike": 64100, "option_type": "CE", "contract": "BANKNIFTY 64100 CE",
+            "old_premium": 868.02, "new_premium": 1370.35, "pct_change": 0.0, "day_pct_change": 57.87,
+            "oi_change": 0, "volume": 13176, "interval_volume": 13176, "spot_price": 64329.1,
+            "data_source": "live", "risk_reward": 2.9, "trade_score": 85.0,
+        },
+    ]
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        stack.enter_context(patch("worker.option_scanner.SessionLocal", return_value=test_db))
+        stack.enter_context(patch.object(test_db, "close", lambda: None))
+        stack.enter_context(patch("worker.option_scanner.get_current_ist_time", return_value=in_hours_ist))
+        stack.enter_context(patch("worker.option_scanner.resolve_execution_gate", return_value=(True, "live", "IN_MARKET_HOURS")))
+        stack.enter_context(patch("worker.option_scanner.is_signal_allowed_hours", return_value=True))
+        stack.enter_context(patch("worker.option_scanner.chain_provider.fetch_option_chain", return_value={"data_source": "live", "records": {"underlyingValue": 64300.0, "data": []}}))
+        stack.enter_context(patch("worker.option_scanner.momentum_detector.detect_momentum", return_value=[]))
+        stack.enter_context(patch("worker.option_scanner.momentum_detector.scan_active_setups", return_value=injected_alerts))
+        mock_tg = stack.enter_context(patch("worker.option_scanner.send_telegram_alert"))
+        run_option_momentum_scan()
+
+    assert mock_tg.call_count == 0
+    assert test_db.query(OptionMomentumHistory).count() == 0
+    assert test_db.query(PaperTrade).count() == 0
+
+    # 4. worker.main run_market_scan blocks PaperTrade when selected option_entry > max_premium
+    dates = pd.date_range(end="2026-12-04 11:00+05:30", periods=30, freq="15min")
+    spot_df = pd.DataFrame({
+        "Open": [64300.0] * 30, "High": [64320.0] * 30, "Low": [64280.0] * 30,
+        "Close": [64300.0] * 30, "Volume": [1000] * 30,
+    }, index=dates)
+    fake_prov = type("FakeProv", (), {
+        "get_history": lambda self, s: spot_df,
+        "get_source_type": lambda self: "LIVE",
+        "is_connected": True,
+        "websocket_connected": True,
+    })()
+    fake_analysis = {
+        "signal": "BUY", "instrument_type": "INDEX", "confidence": 85.0, "reason": "Strong breakout",
+        "indicators": "MSS, FVG", "strategy_score": 85.0, "ml_probability": 70.0, "trade_quality_score": 90.0,
+        "option_contract": "BANKNIFTY 64000 CE", "atm_strike": 64000, "option_type": "CE",
+        "option_entry": 1402.30, "option_sl": 1325.20, "target1": 1510.0, "target2": 1625.0, "target3": 1787.0,
+        "signal_score": 9.5,
+    }
+    test_db.add(DataQuality(provider="angelone", symbol="BANK_NIFTY", data_status="LIVE", trading_eligible=True, age_seconds=0.5, latency_ms=50.0))
+    test_db.commit()
+    with ExitStack() as stack:
+        stack.enter_context(patch("worker.main.SessionLocal", return_value=test_db))
+        stack.enter_context(patch.object(test_db, "close", lambda: None))
+        stack.enter_context(patch("worker.main.MONITORED_TICKERS", ["^NSEBANK"]))
+        stack.enter_context(patch("worker.main.is_market_open", return_value=True))
+        stack.enter_context(patch("worker.main.get_current_ist_time", return_value=in_hours_ist))
+        stack.enter_context(patch("worker.main.get_data_provider", return_value=fake_prov))
+        stack.enter_context(patch("worker.main.perform_market_audit", return_value=None))
+        stack.enter_context(patch("worker.main.check_daily_risk_limits", return_value=(True, "")))
+        stack.enter_context(patch("worker.main.is_signal_allowed_hours", return_value=True))
+        stack.enter_context(patch("worker.main.get_last_signal", return_value="HOLD"))
+        stack.enter_context(patch("worker.main.calculate_consensus_signal", return_value=fake_analysis))
+        stack.enter_context(patch("worker.main.execute_pre_entry_re_validation", return_value=(True, "OK", fake_analysis)))
+        mock_main_tg = stack.enter_context(patch("worker.main.send_telegram_alert"))
+        run_market_scan()
+
+    assert mock_main_tg.call_count == 0
+    assert test_db.query(PaperTrade).count() == 0
+
+
+def test_analytics_and_daily_summary_exclude_max_premium_and_stale_spot_bugs(test_db):
+    from worker.daily_summary import build_daily_v3_summary
+
+    now_utc = datetime(2026, 12, 4, 5, 35, 0, tzinfo=timezone.utc)  # 11:05 IST
+
+    a_clean = OptionMomentumHistory(
+        symbol="NIFTY", strike=25800, option_type="CE", contract="NIFTY 25800 CE",
+        old_premium=150.0, new_premium=180.0, pct_change=20.0, oi_change=5000, volume=10000,
+        spot_price=25810.0, data_source="live", strategy_version="v3.1", timestamp=now_utc
+    )
+    a_bug = OptionMomentumHistory(
+        symbol="BANKNIFTY", strike=64000, option_type="CE", contract="BANKNIFTY 64000 CE",
+        old_premium=911.71, new_premium=1402.30, pct_change=0.0, oi_change=210, volume=83424,
+        spot_price=64296.4, data_source="live", strategy_version="v3.1", audit_flag="MAX_PREMIUM_BUG", timestamp=now_utc
+    )
+    a_stale = OptionMomentumHistory(
+        symbol="BANKNIFTY", strike=62800, option_type="PE", contract="BANKNIFTY 62800 PE",
+        old_premium=300.0, new_premium=350.0, pct_change=0.0, oi_change=100, volume=5000,
+        spot_price=63143.5, data_source="live", strategy_version="v3.1", audit_flag="STALE_SPOT_DATA_BUG", timestamp=now_utc
+    )
+    t_clean = PaperTrade(
+        symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25800 CE",
+        qty=65, initial_qty=65, entry_price=180.0, stop_loss=160.0, plan_type="PLAN_A",
+        status="CLOSED", data_source="live", strategy_version="v3.1",
+        gross_pnl=1000.0, net_pnl=950.0, realized_r=1.5, entry_time=now_utc, exit_time=now_utc + timedelta(minutes=3)
+    )
+    t_max_bug = PaperTrade(
+        symbol="^NSEBANK", direction="BUY_CALL", option_contract="BANKNIFTY 64000 CE",
+        qty=30, initial_qty=30, entry_price=1409.31, stop_loss=1325.20, plan_type="PLAN_A",
+        status="CLOSED", data_source="live", strategy_version="v3.1", audit_flag="MAX_PREMIUM_BUG",
+        gross_pnl=-3083.4, net_pnl=-3156.01, realized_r=-1.36, entry_time=now_utc, exit_time=now_utc + timedelta(minutes=4)
+    )
+    t_stale_bug = PaperTrade(
+        symbol="^NSEBANK", direction="BUY_PUT", option_contract="BANKNIFTY 62800 PE",
+        qty=30, initial_qty=30, entry_price=350.0, stop_loss=320.0, plan_type="PLAN_A",
+        status="CLOSED", data_source="live", strategy_version="v3.1", audit_flag="STALE_SPOT_DATA_BUG",
+        gross_pnl=-1500.0, net_pnl=-1550.0, realized_r=-1.0, entry_time=now_utc, exit_time=now_utc + timedelta(minutes=5)
+    )
+    test_db.add_all([a_clean, a_bug, a_stale, t_clean, t_max_bug, t_stale_bug])
+    test_db.commit()
+
+    perf = get_analytics_performance(test_db, strategy_version="v3.1")
+    assert perf["total_trades"] == 1
+    assert perf["net_pnl"] == 950.0
+
+    bd = get_analytics_breakdown(test_db, strategy_version="v3.1")
+    assert bd["plan_comparison"]["PLAN_A"]["closed_count"] == 1
+
+    _, summary_metrics = build_daily_v3_summary(
+        test_db, target_date_ist=now_utc.astimezone(IST).date(), strategy_version="v3.1", runtime_errors=0
+    )
+    assert summary_metrics["alerts_sent"] == 1
+    assert summary_metrics["trades"] == 1
+    assert summary_metrics["net_pnl"] == 950.0
