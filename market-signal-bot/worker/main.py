@@ -24,7 +24,8 @@ from signals.providers.angelone_rate_limiter import ANGEL_RATE_LIMITER, RUNTIME_
 from signals.engine import calculate_consensus_signal
 from signals.strike_selector import score_and_select_best_strike
 from paper_trading.engine import PaperTradingManager
-from worker.option_scanner import run_option_momentum_scan
+from worker.option_scanner import run_option_momentum_scan, check_spot_structural_confluence
+from signals.option_gates import passes_all_gates, log_blocked_contract_scan
 from signals.market_hours import (
     is_market_open,
     is_market_hours,
@@ -805,7 +806,7 @@ def run_market_scan():
             indicators=analysis['indicators'],
             system_mode=system_mode,
             data_source=provider_src,
-            strategy_version=get_system_setting_str("strategy_version", "v3", db=db),
+            strategy_version=get_system_setting_str("strategy_version", "v3.1", db=db),
             
             # Decisions logs
             strategy_score=analysis.get('strategy_score', 0.0),
@@ -871,9 +872,51 @@ def run_market_scan():
             if opt_contract == "N/A" or opt_entry <= 0:
                 continue
 
-            max_premium = get_system_setting_float("max_premium", 600.0, db=db)
-            if max_premium > 0 and opt_entry > max_premium:
-                logger.info(f"Skipping PaperTrade & alert for {opt_contract}: option_entry ₹{opt_entry:.2f} > max_premium ₹{max_premium:.2f}")
+            opt_type_code = analysis.get("option_type") or ("CE" if sig == "BUY" else "PE")
+            contract_payload = {
+                "contract": opt_contract,
+                "symbol": symbol,
+                "strike": analysis.get("atm_strike") or 0,
+                "option_type": opt_type_code,
+                "lastPrice": opt_entry,
+                "bidprice": float(analysis.get("option_bid", 0.0) or 0.0),
+                "askprice": float(analysis.get("option_ask", 0.0) or 0.0),
+                "volume_unit": analysis.get("option_volume_unit", "contracts"),
+                "expiryDate": analysis.get("option_expiry"),
+                "stop_loss": opt_sl,
+            }
+            if analysis.get("option_oi") is not None and int(analysis.get("option_oi") or 0) > 0:
+                contract_payload["openInterest"] = int(analysis["option_oi"])
+            gate_ctx = {
+                "db": db,
+                "symbol": symbol,
+                "option_type": opt_type_code,
+                "spot_price": close_price,
+                "data_source": provider_src,
+                "volume_unit": contract_payload["volume_unit"],
+                "allow_simulated": False,
+                "enforce_market_hours": True,
+                "enforce_signal_window": True,
+                "explicit_test_flag": False,
+                "now_ist": ist_now,
+                "enforce_spot_trend": True,
+                "spot_confluence_fn": check_spot_structural_confluence,
+                "enforce_cooldown": True,
+            }
+            gate_ok, gate_reason = passes_all_gates(contract_payload, gate_ctx)
+            if not gate_ok:
+                logger.info(f"Skipping PaperTrade & alert for {opt_contract}: {gate_reason}")
+                log_blocked_contract_scan(
+                    db=db,
+                    symbol=symbol,
+                    contract_str=opt_contract,
+                    spot_price=close_price,
+                    direction="BUY_CALL" if sig == "BUY" else "BUY_PUT",
+                    reason=gate_reason,
+                    strategy_score=float(analysis.get("strategy_score", 0.0) or 0.0),
+                    ml_probability=float(analysis.get("ml_probability", 0.0) or 0.0),
+                    trade_quality=float(analysis.get("trade_quality_score", 0.0) or 0.0),
+                )
                 continue
 
             dup = db.query(PaperTrade).filter(PaperTrade.symbol == symbol, PaperTrade.status == "ACTIVE").first()
@@ -940,7 +983,7 @@ def run_market_scan():
                 reason=analysis['reason'],
                 system_mode=system_mode,
                 data_source=effective_src,
-                strategy_version=get_system_setting_str("strategy_version", "v3", db=db),
+                strategy_version=get_system_setting_str("strategy_version", "v3.1", db=db),
                 
                 # Detailed execution metrics
                 signal_price=sig_price,

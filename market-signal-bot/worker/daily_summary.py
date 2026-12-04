@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from db.database import SessionLocal
 from db.models import OptionMomentumHistory, PaperTrade, SystemSettings, UserSubscription
+from config.system_settings import get_system_setting_str
 from signals.market_hours import IST, get_current_ist_time
 from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
 from worker.option_scanner import send_telegram_alert
@@ -31,7 +32,7 @@ def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> b
 def build_daily_v3_summary(
     db: Session,
     target_date_ist: Optional[date] = None,
-    strategy_version: str = "v3",
+    strategy_version: str = "v3.1",
     runtime_errors: Optional[int] = None
 ) -> Tuple[str, Dict[str, Any]]:
     """
@@ -99,13 +100,18 @@ def build_daily_v3_summary(
     return "\n".join(msg_lines), metrics
 
 
-def run_daily_v3_summary_job(db: Optional[Session] = None, target_date_ist: Optional[date] = None) -> Dict[str, Any]:
-    """Builds and dispatches the 15:45 IST v3 daily Telegram summary."""
+def run_daily_v3_summary_job(
+    db: Optional[Session] = None,
+    target_date_ist: Optional[date] = None,
+    strategy_version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds and dispatches the 15:45 IST active-version daily Telegram summary."""
     owns_db = db is None
     if owns_db:
         db = SessionLocal()
     try:
-        msg, metrics = build_daily_v3_summary(db, target_date_ist=target_date_ist, strategy_version="v3")
+        active_ver = strategy_version or get_system_setting_str("strategy_version", "v3.1", db=db)
+        msg, metrics = build_daily_v3_summary(db, target_date_ist=target_date_ist, strategy_version=active_ver)
 
         chat_ids = [s.chat_id for s in db.query(UserSubscription).filter(UserSubscription.is_active == True).all()]
         set_chat = db.query(SystemSettings).filter(SystemSettings.key == "telegram_chat_id").first()

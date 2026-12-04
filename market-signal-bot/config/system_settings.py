@@ -22,7 +22,7 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "min_option_alert_rr": "2.0",
 
     # Phase 3: Better Signals, Sanity Checks & Strategy Version
-    "strategy_version": "v3",
+    "strategy_version": "v3.1",
     "score_gate_enabled": "false",
     "max_premium": "600.0",
     "tick_min_valid_price": "0.05",

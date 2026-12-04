@@ -18,6 +18,11 @@ from config.system_settings import (
     get_system_setting_str,
 )
 from signals.option_chain_provider import NSEOptionChainProvider
+from signals.option_gates import (
+    check_cooldown_and_daily_cap,
+    log_blocked_contract_scan,
+    passes_all_gates,
+)
 from signals.option_momentum import OptionMomentumDetector
 from signals.option_trades import format_trade_plan_telegram_alert, append_status_banner_to_alert, TradePlan
 from signals.market_hours import (
@@ -168,34 +173,16 @@ def is_recent_duplicate(
         owns_db = True
 
     try:
-        now_utc = get_current_utc_time()
-        today_ist_str = now_utc.astimezone(IST).strftime("%Y-%m-%d")
-
-        daily_cap = get_system_setting_int("daily_alert_cap", DAILY_ALERT_CAP, db=db)
-        global_cd_secs = get_system_setting_int("global_alert_cooldown_seconds", GLOBAL_ALERT_COOLDOWN_SECONDS, db=db)
-        strike_cd_mins = cooldown_minutes if cooldown_minutes is not None else get_system_setting_int("strike_cooldown_minutes", STRIKE_COOLDOWN_MINUTES, db=db)
-
-        quota = db.query(DailyAlertQuota).filter(DailyAlertQuota.date_ist == today_ist_str).first()
-        if quota:
-            if (quota.alert_count or 0) >= daily_cap:
-                logger.info(f"Daily high-conviction alert cap ({daily_cap}) reached for {today_ist_str}. Skipping {contract}.")
-                return True
-            last_global = _ensure_utc(quota.last_global_alert_time)
-            if last_global is not None:
-                elapsed = (now_utc - last_global).total_seconds()
-                if elapsed < global_cd_secs:
-                    logger.info(f"Global alert cooldown active ({int(elapsed)}s / {global_cd_secs}s). Skipping {contract}.")
-                    return True
-
-        cd_row = db.query(AlertCooldownState).filter(AlertCooldownState.contract == contract).first()
-        if cd_row and cd_row.last_alert_time is not None:
-            last_time = _ensure_utc(cd_row.last_alert_time)
-            last_price = float(cd_row.last_alert_price or 0.0)
-            if (now_utc - last_time).total_seconds() < (strike_cd_mins * 60):
-                price_change = abs(current_price - last_price) / last_price if last_price > 0 else 0.0
-                if price_change < 0.06:
-                    return True
-        return False
+        passed, reason = check_cooldown_and_daily_cap(
+            contract=contract,
+            current_price=current_price,
+            cooldown_minutes=cooldown_minutes,
+            db=db,
+            now_utc=get_current_utc_time(),
+        )
+        if not passed:
+            logger.info(f"{reason}. Skipping {contract}.")
+        return not passed
     finally:
         if owns_db:
             db.close()
@@ -359,29 +346,40 @@ def create_dual_paper_trades_for_alert(
     - Blocks creation outside market hours (09:15-15:30 IST Mon-Fri) unless an explicit test flag
       is set (in which case created rows are tagged data_source = 'test').
     """
-    if str(data_source or "").lower() in ("simulated", "synthetic", "fallback", "offline"):
-        logger.info(f"Blocking PaperTrade creation for non-live/simulated alert: {history_entry.contract} ({data_source})")
-        return None, None
-
-    max_premium = get_system_setting_float("max_premium", 600.0, db=db)
+    gate_ctx = {
+        "db": db,
+        "symbol": history_entry.symbol,
+        "option_type": history_entry.option_type,
+        "spot_price": float(getattr(history_entry, "spot_price", 0.0) or 0.0),
+        "data_source": data_source,
+        "allow_simulated": False,
+        "enforce_market_hours": True,
+        "enforce_signal_window": False,
+        "explicit_test_flag": explicit_test_flag,
+        "trade_plan": trade_plan,
+        "enforce_atr_sl": trade_plan is not None,
+    }
     plan_a_entry = float(trade_plan.plan_a.entry_price) if (trade_plan and getattr(trade_plan, "plan_a", None)) else 0.0
     check_price = max(float(current_ltp or 0.0), float(getattr(history_entry, "new_premium", 0.0) or 0.0), plan_a_entry)
-    if max_premium > 0 and check_price > max_premium:
-        logger.info(f"Blocking PaperTrade creation for {history_entry.contract}: premium ₹{check_price:.2f} > max_premium ₹{max_premium:.2f}")
+    contract_payload = {
+        "contract": history_entry.contract,
+        "symbol": history_entry.symbol,
+        "strike": history_entry.strike,
+        "option_type": history_entry.option_type,
+        "lastPrice": check_price,
+        "dte": getattr(history_entry, "dte", None),
+        "spread_pct": getattr(history_entry, "spread_pct", None),
+    }
+    ok, gate_reason = passes_all_gates(contract_payload, gate_ctx)
+    if not ok:
+        logger.info(f"Blocking PaperTrade creation for {history_entry.contract}: {gate_reason}")
         return None, None
-
-    allowed_exec, resolved_source, gate_reason = resolve_execution_gate(
-        explicit_test_flag=explicit_test_flag,
-        data_source=data_source
-    )
-    if not allowed_exec:
-        logger.info(f"Blocking PaperTrade creation outside market hours ({gate_reason}): {history_entry.contract}")
-        return None, None
+    resolved_source = gate_ctx["gate_meta"].get("resolved_data_source", data_source)
 
     sym_code = "^NSEI" if history_entry.symbol == "NIFTY" else ("^NSEBANK" if history_entry.symbol == "BANKNIFTY" else history_entry.symbol)
     dir_code = "BUY_CALL" if history_entry.option_type == "CE" else "BUY_PUT"
     now_utc = get_current_utc_time()
-    strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
+    strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
     ext_pct = getattr(trade_plan, "extension_pct", None)
     ext_atr = getattr(trade_plan, "extension_atr", None)
 
@@ -530,8 +528,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
 
     symbols_to_scan = ["NIFTY", "BANKNIFTY"]
     data_provider = get_data_provider()
-    strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
-    max_premium = get_system_setting_float("max_premium", 600.0, db=db)
+    strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
 
     try:
         for symbol in symbols_to_scan:
@@ -550,26 +547,70 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
             except Exception:
                 pass
 
+            chain["_record_blocked"] = True
+            chain["_blocked_candidates"] = []
+
             # 1. Detect fast 1-minute momentum spikes using DB snapshots
             alerts = momentum_detector.detect_momentum(chain, symbol, db=db)
 
             # 2. Also scan for structural setups (Double bottom / Base bounce, Higher low breakouts)
             structural_setups = momentum_detector.scan_active_setups(chain, symbol, db=db)
+            for blk in chain.get("_blocked_candidates", []):
+                log_blocked_contract_scan(
+                    db=db,
+                    symbol=blk.get("symbol", symbol),
+                    contract_str=blk["contract"],
+                    spot_price=float(blk.get("spot_price", 0.0) or 0.0),
+                    direction="BUY_CALL" if blk.get("option_type") == "CE" else "BUY_PUT",
+                    reason=blk["reason"],
+                )
+
             all_alerts = alerts + [s for s in structural_setups if not any(a["contract"] == s["contract"] for a in alerts)]
 
             for alert in all_alerts:
                 contract_key = alert["contract"]
                 current_price = float(alert["new_premium"])
-                if max_premium > 0 and current_price > max_premium:
-                    logger.info(f"Skipping {contract_key}: premium ₹{current_price:.2f} > max_premium ₹{max_premium:.2f}")
-                    continue
                 raw_alert_source = str(alert.get("data_source", raw_source)).lower()
-                if raw_alert_source in ("simulated", "synthetic", "fallback", "offline"):
-                    logger.info(f"Skipping non-live simulated signal for {contract_key}.")
-                    continue
-
-                # Tag off-hours explicit-test runs strictly as data_source='test'
                 effective_data_source = "test" if gate_data_source == "test" else raw_alert_source
+
+                # Shared Phase 3+ gatekeeper across all alert & paper-trade paths
+                gate_ctx: Dict[str, Any] = {
+                    "db": db,
+                    "symbol": alert["symbol"],
+                    "option_type": alert["option_type"],
+                    "spot_price": float(alert.get("spot_price", 0.0) or 0.0),
+                    "data_source": raw_alert_source,
+                    "volume_unit": alert.get("volume_unit", "contracts"),
+                    "allow_simulated": False,
+                    "enforce_market_hours": True,
+                    "enforce_signal_window": True,
+                    "explicit_test_flag": explicit_test_flag or (gate_data_source == "test"),
+                    "now_ist": ist_now,
+                    "now_utc": utc_now,
+                    "enforce_spot_trend": True,
+                    "spot_confluence_fn": check_spot_structural_confluence,
+                    "chain_records": chain.get("records", {}),
+                    "oi_flow_fn": check_smart_money_oi_flow,
+                    "enforce_cooldown": True,
+                    "cooldown_fn": lambda c, p, db=db: (
+                        (False, f"Cooldown/daily cap active for {c}")
+                        if is_recent_duplicate(c, p, db=db)
+                        else (True, "OK")
+                    ),
+                }
+                gate_ok, gate_block_reason = passes_all_gates(alert, gate_ctx)
+                if not gate_ok:
+                    logger.info(f"Skipping {contract_key}: {gate_block_reason}")
+                    log_blocked_contract_scan(
+                        db=db,
+                        symbol=alert["symbol"],
+                        contract_str=contract_key,
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
+                        reason=gate_block_reason,
+                        strategy_score=float(alert.get("trade_score", 0.0) or 0.0),
+                    )
+                    continue
 
                 # High-Conviction Setup Filter: score gate OFF by default (log score only), R:R gate active
                 score_gate_on = get_system_setting_bool("score_gate_enabled", False, db=db)
@@ -578,9 +619,23 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                 trade_score = alert.get("trade_score", 0.0)
                 rr_val = alert.get("risk_reward", 0.0)
                 if score_gate_on and trade_score < min_score:
-                    logger.info(f"Skipping {contract_key}: score gate enabled ({trade_score:.1f} < {min_score:.1f})")
+                    reason_score = f"SCORE_GATE_FAILED: {trade_score:.1f} < {min_score:.1f}"
+                    logger.info(f"Skipping {contract_key}: {reason_score}")
+                    log_blocked_contract_scan(
+                        db=db, symbol=alert["symbol"], contract_str=contract_key,
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
+                        reason=reason_score, strategy_score=float(trade_score or 0.0),
+                    )
                     continue
                 if rr_val < min_rr:
+                    reason_rr = f"MIN_RR_FAILED: {rr_val:.2f} < {min_rr:.2f}"
+                    log_blocked_contract_scan(
+                        db=db, symbol=alert["symbol"], contract_str=contract_key,
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
+                        reason=reason_rr, strategy_score=float(trade_score or 0.0),
+                    )
                     continue
 
                 # Safely validate instrument lot size
@@ -590,28 +645,8 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     logger.warning(f"Skipping contract {contract_key}: {ex}")
                     continue
 
-                # Check DB-backed de-duplication & rate limits (survives restarts)
-                if is_recent_duplicate(contract_key, current_price, db=db):
-                    continue
-
-                # Enforce Spot Structural Confluence & Spot Trend Confirmation (spot > VWAP & short EMA for CE; opposite for PE)
-                has_confluence, conf_reason = check_spot_structural_confluence(
-                    alert["symbol"], alert["option_type"], alert.get("spot_price", 0.0), db=db
-                )
-                if not has_confluence:
-                    logger.info(f"Skipping {contract_key}: Spot structural confluence failed -> {conf_reason}")
-                    continue
-
-                # Enforce Smart Money Order Flow & OI Unwinding Filter
-                records_data = chain.get("records", {})
-                oi_ok, oi_reason = check_smart_money_oi_flow(
-                    records_data, alert["strike"], alert["option_type"], alert.get("pct_change", 0.0)
-                )
-                if not oi_ok:
-                    logger.info(f"Skipping {contract_key}: Smart money OI filter failed -> {oi_reason}")
-                    continue
-
                 # Re-enrich TradePlan with option 1m candles + confirmed spot trend alignment when available
+                opt_df_1m = None
                 trade_plan: Optional[TradePlan] = alert.get("trade_plan")
                 if hasattr(data_provider, "get_contract_candles") and alert.get("symboltoken"):
                     opt_df_1m = data_provider.get_contract_candles("NFO", str(alert["symboltoken"]), interval="1m")
@@ -657,6 +692,26 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         spot_trend_aligned=True,
                         spot_adx=chain.get("_spot_adx"),
                     )
+
+                if trade_plan is not None:
+                    sl_ctx = {
+                        **gate_ctx,
+                        "enforce_spot_trend": False,
+                        "enforce_cooldown": False,
+                        "enforce_atr_sl": True,
+                        "trade_plan": trade_plan,
+                        "option_candles": opt_df_1m,
+                    }
+                    sl_ok, sl_reason = passes_all_gates(alert, sl_ctx)
+                    if not sl_ok:
+                        logger.info(f"Skipping {contract_key}: {sl_reason}")
+                        log_blocked_contract_scan(
+                            db=db, symbol=alert["symbol"], contract_str=contract_key,
+                            spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                            direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
+                            reason=sl_reason, strategy_score=float(trade_score or 0.0),
+                        )
+                        continue
 
                 # Update any previous open Telegram alert for the same contract before sending the new one
                 prior_alerts = db.query(OptionMomentumHistory).filter(

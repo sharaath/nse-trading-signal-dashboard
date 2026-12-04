@@ -67,7 +67,7 @@ def test_phase3_config_defaults(test_db):
     assert DEFAULT_SYSTEM_SETTINGS["max_premium"] == "600.0"
     assert DEFAULT_SYSTEM_SETTINGS["option_sl_atr_multiplier"] == "1.8"
     assert DEFAULT_SYSTEM_SETTINGS["option_sl_max_cap_pct"] == "12.0"
-    assert DEFAULT_SYSTEM_SETTINGS["strategy_version"] == "v3"
+    assert DEFAULT_SYSTEM_SETTINGS["strategy_version"] == "v3.1"
     assert get_system_setting_bool("score_gate_enabled", True, db=test_db) is False
     assert get_system_setting_bool("skip_expiry_day", True, db=test_db) is False
     assert get_system_setting_bool("skip_day_before_expiry", True, db=test_db) is False
@@ -209,14 +209,14 @@ def test_option_candle_sl_and_cap_plus_extension_logging(test_db):
         spot_trend_aligned=True,
         spot_adx=29.0,  # > 25.0 triggers SHALLOW_236_VWAP adaptive mode
     )
-    assert plan.strategy_version == "v3"
+    assert plan.strategy_version == "v3.1"
     assert plan.pullback_mode == "SHALLOW_236_VWAP"
     assert plan.dte == 1
     assert plan.extension_pct is not None
     msg = format_trade_plan_telegram_alert(plan)
     assert "DTE:" in msg
     assert "SHALLOW_236_VWAP" in msg
-    assert "v3" in msg
+    assert "v3.1" in msg
 
 
 def test_phase3_filters_premium_spread_oi_and_dte_warn_only(test_db):
@@ -268,7 +268,7 @@ def test_phase3_filters_premium_spread_oi_and_dte_warn_only(test_db):
     assert alerts[0]["strike"] == 25850
     assert alerts[0]["dte"] == 0
     assert "HIGH THETA RISK" in alerts[0]["dte_warning"]
-    assert alerts[0]["strategy_version"] == "v3"
+    assert alerts[0]["strategy_version"] == "v3.1"
 
 
 def test_slippage_r_and_analytics_live_only_toggle(test_db):

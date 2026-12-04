@@ -447,6 +447,11 @@ def calculate_consensus_signal(df: pd.DataFrame, enabled_strategies: List[str] =
         "option_entry": round(opt_entry, 2),
         "option_bid": float(opt_bid) if opt_bid else 0.0,
         "option_ask": float(opt_ask) if opt_ask else 0.0,
+        "option_oi": int(best_strike.get("oi", 0)) if best_strike else 0,
+        "option_volume_unit": (
+            opt_chain.get("volume_unit") or ("quantity" if opt_chain.get("provider") == "angelone" else "contracts")
+        ) if isinstance(opt_chain, dict) else "contracts",
+        "option_expiry": opt_contract.get("expiryDate") if isinstance(opt_contract, dict) else None,
         "option_target": round(opt_t2, 2),
         "option_sl": round(opt_sl, 2),
         "option_iv": float(opt_chain.get("chain", [{}])[0].get("ce_iv" if opt_type == "CE" else "pe_iv", 15.0)) if opt_chain.get("chain") else 15.0,

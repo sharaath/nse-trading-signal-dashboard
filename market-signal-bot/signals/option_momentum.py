@@ -12,9 +12,8 @@ from config.system_settings import (
     get_system_setting_str,
 )
 from signals.market_hours import get_current_utc_time
+from signals.option_gates import normalize_volume_to_contracts, passes_all_gates
 from signals.price_sanity import TickSanityChecker
-from signals.option_chain_provider import calculate_dte
-from db.instruments import get_lot_size
 
 logger = logging.getLogger(__name__)
 
@@ -92,22 +91,6 @@ def cleanup_stale_contract_snapshots(db: Session, max_age_hours: int = 24) -> in
         logger.info(f"Cleaned up {deleted} stale ContractSnapshot rows older than {max_age_hours}h.")
     return deleted
 
-def normalize_volume_to_contracts(volume: int, symbol: str, volume_unit: str = "contracts") -> int:
-    """
-    Normalizes reported option volume to derivative CONTRACTS before applying threshold rules:
-    - Angel One ('quantity' / 'shares'): divides by instrument lot_size (quantity // lot_size).
-    - NSE ('contracts'): already reported in contracts.
-    """
-    vol_int = max(0, int(volume or 0))
-    unit = (volume_unit or "contracts").lower()
-    if unit in ("quantity", "shares", "qty"):
-        try:
-            lot_size = get_lot_size(symbol)
-            return vol_int // lot_size if lot_size > 0 else vol_int
-        except ValueError:
-            return vol_int
-    return vol_int
-
 def is_option_spike(
     one_min_pct_change: float,
     interval_volume: int,
@@ -160,6 +143,85 @@ class OptionMomentumDetector:
         self.sanity_checker = TickSanityChecker()
         self._iv_history: Dict[str, List[float]] = {}
 
+    def _seed_sanity_baseline(
+        self,
+        contract_str: str,
+        key: str,
+        prev_snapshot: Dict[str, Any],
+        db: Optional[Session],
+    ) -> None:
+        if contract_str in self.sanity_checker._last_valid:
+            return
+        if db is not None:
+            from db.models import ContractSnapshot
+            existing_snap = db.query(ContractSnapshot).filter(ContractSnapshot.contract == contract_str).first()
+            if existing_snap and (existing_snap.last_price or 0.0) > 0:
+                self.sanity_checker.seed(contract_str, float(existing_snap.last_price), existing_snap.timestamp)
+        elif key in prev_snapshot and float(prev_snapshot[key].get("lastPrice", 0.0)) > 0:
+            self.sanity_checker.seed(contract_str, float(prev_snapshot[key]["lastPrice"]))
+
+    def _evaluate_contract_gates(
+        self,
+        opt_data: Dict[str, Any],
+        symbol: str,
+        strike: int,
+        opt_type: str,
+        spot_price: float,
+        option_chain: Dict[str, Any],
+        default_expiry_str: Optional[str],
+        data_source: str,
+        source_volume_unit: str,
+        db: Optional[Session],
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        contract_str = f"{symbol} {strike} {opt_type}"
+        contract_payload = dict(opt_data)
+        contract_payload.update({
+            "symbol": symbol,
+            "strike": strike,
+            "option_type": opt_type,
+            "contract": contract_str,
+            "volume_unit": source_volume_unit,
+        })
+        gate_ctx: Dict[str, Any] = {
+            "db": db,
+            "symbol": symbol,
+            "option_type": opt_type,
+            "spot_price": spot_price,
+            "data_source": data_source,
+            "volume_unit": source_volume_unit,
+            "default_expiry_str": default_expiry_str,
+            "sanity_checker": self.sanity_checker,
+            "enforce_market_hours": bool(option_chain.get("_enforce_market_hours", False)),
+            "enforce_signal_window": bool(option_chain.get("_enforce_signal_window", True)),
+            "allow_simulated": bool(option_chain.get("_allow_simulated", True)),
+            "enforce_spot_trend": bool(option_chain.get("_enforce_spot_trend", False)),
+            "spot_confluence_fn": option_chain.get("_spot_confluence_fn"),
+            "chain_records": option_chain.get("_chain_records"),
+            "oi_flow_fn": option_chain.get("_oi_flow_fn"),
+            "enforce_cooldown": bool(option_chain.get("_enforce_cooldown", False)),
+            "cooldown_fn": option_chain.get("_cooldown_fn"),
+            "now_ist": option_chain.get("_now_ist"),
+            "now_utc": option_chain.get("_now_utc") or get_current_utc_time(),
+            "explicit_test_flag": bool(option_chain.get("_explicit_test_flag", False)),
+        }
+        passed, reason = passes_all_gates(contract_payload, gate_ctx)
+        return passed, reason, gate_ctx.get("gate_meta", {})
+
+    def _compute_iv_warning(self, symbol: str, opt_data: Dict[str, Any], iv_warn_mult: float) -> Tuple[Optional[float], Optional[str]]:
+        iv_val = opt_data.get("impliedVolatility")
+        iv_float = round(float(iv_val), 1) if (iv_val is not None and float(iv_val) > 0) else None
+        iv_warning = None
+        if iv_float is not None:
+            hist_list = self._iv_history.setdefault(symbol, [])
+            if len(hist_list) >= 3:
+                avg_iv = sum(hist_list[-30:]) / len(hist_list[-30:])
+                if avg_iv > 0 and iv_float >= avg_iv * iv_warn_mult:
+                    iv_warning = f"HIGH IV ({iv_float:.1f}% vs {avg_iv:.1f}% avg)"
+            hist_list.append(iv_float)
+            if len(hist_list) > 100:
+                self._iv_history[symbol] = hist_list[-100:]
+        return iv_float, iv_warning
+
     def detect_momentum(self, option_chain: Dict[str, Any], symbol: str = "NIFTY", db: Optional[Session] = None) -> List[Dict[str, Any]]:
         """
         Processes option chain payload and returns list of fast-moving option momentum alerts.
@@ -202,15 +264,9 @@ class OptionMomentumDetector:
             "quantity" if option_chain.get("provider") == "angelone" else "contracts"
         )
 
-        # Config-driven Phase 3 quality/risk filters
-        max_premium = get_system_setting_float("max_premium", 600.0, db=db)
-        max_spread_pct = get_system_setting_float("max_spread_pct", 2.0, db=db)
-        min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
-        dte_warn_threshold = get_system_setting_int("dte_warn_threshold", 1, db=db)
-        skip_expiry_day = get_system_setting_bool("skip_expiry_day", False, db=db)
-        skip_day_before_expiry = get_system_setting_bool("skip_day_before_expiry", False, db=db)
+        # Config-driven Phase 3+ settings
         iv_warn_mult = get_system_setting_float("iv_warn_multiplier", 1.3, db=db)
-        strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
 
         chain_expiry_dates = records.get("expiryDates") or []
         default_expiry_str = chain_expiry_dates[0] if chain_expiry_dates else None
@@ -236,8 +292,6 @@ class OptionMomentumDetector:
                 raw_oi_change = int(opt_data.get("changeinOpenInterest", 0))
                 volume = int(opt_data.get("totalTradedVolume", 0))
                 day_pct_chg = float(opt_data.get("pChange", 0.0))
-                bid_price = float(opt_data.get("bidprice", 0.0) or 0.0)
-                ask_price = float(opt_data.get("askprice", 0.0) or 0.0)
 
                 if last_price <= 0:
                     continue
@@ -245,71 +299,37 @@ class OptionMomentumDetector:
                 contract_str = f"{symbol} {strike} {opt_type}"
                 key = f"{strike}_{opt_type}"
 
-                # Seed sanity baseline from DB/memory snapshot if not yet tracked in memory
-                if contract_str not in self.sanity_checker._last_valid:
-                    if db is not None:
-                        from db.models import ContractSnapshot
-                        existing_snap = db.query(ContractSnapshot).filter(ContractSnapshot.contract == contract_str).first()
-                        if existing_snap and (existing_snap.last_price or 0.0) > 0:
-                            self.sanity_checker.seed(contract_str, float(existing_snap.last_price), existing_snap.timestamp)
-                    elif key in prev_snapshot and float(prev_snapshot[key].get("lastPrice", 0.0)) > 0:
-                        self.sanity_checker.seed(contract_str, float(prev_snapshot[key]["lastPrice"]))
+                self._seed_sanity_baseline(contract_str, key, prev_snapshot, db)
 
-                # 1. Tick sanity check (rejects <= 0.05 and unconfirmed >50% jumps within seconds)
-                tick_ok, tick_reason = self.sanity_checker.validate_tick(contract_str, last_price, db=db)
-                if not tick_ok:
-                    logger.warning(f"Skipping bad option tick for {contract_str}: {tick_reason}")
+                passed, block_reason, gate_meta = self._evaluate_contract_gates(
+                    opt_data=opt_data,
+                    symbol=symbol,
+                    strike=strike,
+                    opt_type=opt_type,
+                    spot_price=spot_price,
+                    option_chain=option_chain,
+                    default_expiry_str=default_expiry_str,
+                    data_source=data_source,
+                    source_volume_unit=source_volume_unit,
+                    db=db,
+                )
+                if not passed:
+                    logger.debug(f"Blocked {contract_str} in detect_momentum: {block_reason}")
+                    if option_chain.get("_record_blocked") or day_pct_chg >= 4.0 or volume >= 1000:
+                        option_chain.setdefault("_blocked_candidates", []).append({
+                            "contract": contract_str,
+                            "symbol": symbol,
+                            "option_type": opt_type,
+                            "spot_price": spot_price,
+                            "price": last_price,
+                            "reason": block_reason,
+                        })
                     continue
 
-                # 2. Max premium filter (default 600)
-                if max_premium > 0 and last_price > max_premium:
-                    logger.debug(f"Skipping {contract_str}: premium ₹{last_price:.2f} > max_premium ₹{max_premium:.2f}")
-                    continue
-
-                # 3. Minimum OI filter in CONTRACTS (normalize Angel One quantity -> contracts via lot_size)
-                oi_contracts = normalize_volume_to_contracts(oi, symbol, source_volume_unit)
-                if "openInterest" in opt_data and min_oi > 0 and oi_contracts < min_oi:
-                    logger.debug(
-                        f"Skipping {contract_str}: OI {oi_contracts:,} contracts "
-                        f"(raw={oi:,} {source_volume_unit}) < min_option_oi {min_oi:,}"
-                    )
-                    continue
-
-                # 4. Spread filter ONLY when valid bid > 0 and ask > 0
-                spread_pct = None
-                if bid_price > 0 and ask_price > 0 and ask_price >= bid_price:
-                    spread_pct = round(((ask_price - bid_price) / last_price) * 100.0, 2)
-                    if spread_pct > max_spread_pct:
-                        logger.info(f"Skipping {contract_str}: spread {spread_pct:.2f}% > max_spread_pct {max_spread_pct:.2f}%")
-                        continue
-
-                # 5. DTE calculation & warning (skip only when explicitly configured)
-                expiry_str = opt_data.get("expiryDate") or default_expiry_str
-                dte_val = calculate_dte(expiry_str)
-                dte_warning = None
-                if dte_val is not None:
-                    if dte_val == 0 and skip_expiry_day:
-                        logger.info(f"Skipping {contract_str}: 0 DTE (skip_expiry_day=True)")
-                        continue
-                    if dte_val == 1 and skip_day_before_expiry:
-                        logger.info(f"Skipping {contract_str}: 1 DTE (skip_day_before_expiry=True)")
-                        continue
-                    if dte_val <= dte_warn_threshold:
-                        dte_warning = f"HIGH THETA RISK ({dte_val} DTE)"
-
-                # 6. Implied Volatility check & rolling average warning
-                iv_val = opt_data.get("impliedVolatility")
-                iv_float = round(float(iv_val), 1) if (iv_val is not None and float(iv_val) > 0) else None
-                iv_warning = None
-                if iv_float is not None:
-                    hist_list = self._iv_history.setdefault(symbol, [])
-                    if len(hist_list) >= 3:
-                        avg_iv = sum(hist_list[-30:]) / len(hist_list[-30:])
-                        if avg_iv > 0 and iv_float >= avg_iv * iv_warn_mult:
-                            iv_warning = f"HIGH IV ({iv_float:.1f}% vs {avg_iv:.1f}% avg)"
-                    hist_list.append(iv_float)
-                    if len(hist_list) > 100:
-                        self._iv_history[symbol] = hist_list[-100:]
+                spread_pct = gate_meta.get("spread_pct")
+                dte_val = gate_meta.get("dte")
+                dte_warning = gate_meta.get("dte_warning")
+                iv_float, iv_warning = self._compute_iv_warning(symbol, opt_data, iv_warn_mult)
 
                 if db is not None:
                     old_price, interval_vol, interval_oi = get_and_update_contract_snapshot(
@@ -455,8 +475,17 @@ class OptionMomentumDetector:
         source_volume_unit = option_chain.get("volume_unit") or (
             "quantity" if option_chain.get("provider") == "angelone" else "contracts"
         )
-        max_premium = get_system_setting_float("max_premium", 600.0, db=db)
+        data_source = option_chain.get("data_source", "live")
+        chain_expiry_dates = records.get("expiryDates") or []
+        default_expiry_str = chain_expiry_dates[0] if chain_expiry_dates else None
+        iv_warn_mult = get_system_setting_float("iv_warn_multiplier", 1.3, db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
         min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
+        spot_df = option_chain.get("_spot_df")
+        spot_adx = option_chain.get("_spot_adx")
+        spot_trend_aligned = option_chain.get("_spot_trend_aligned")
+        option_candles_map = option_chain.get("_option_candles_map") or {}
+        prev_snapshot = self.previous_snapshots.get(symbol, {})
 
         setups: List[Dict[str, Any]] = []
         for row in data_rows:
@@ -479,66 +508,119 @@ class OptionMomentumDetector:
 
                 if last_price <= 5.0:
                     continue
-                if max_premium > 0 and last_price > max_premium:
-                    logger.debug(f"Skipping {symbol} {strike} {opt_type}: premium ₹{last_price:.2f} > max_premium ₹{max_premium:.2f}")
-                    continue
                 if volume > 0 and volume < 1000 and oi < min_oi:
                     continue
 
                 is_momentum = pct_chg >= 4.0 and (oi_change > 0 or volume >= 2000 or oi >= 20000)
                 is_demand_base = (volume >= 5000 or oi >= 50000) and -3.0 <= pct_chg <= 3.0
 
-                if is_momentum or is_demand_base:
-                    contract_str = f"{symbol} {strike} {opt_type}"
-                    old_p = round(last_price / (1.0 + pct_chg / 100.0), 2) if pct_chg != -100 else last_price
+                if not (is_momentum or is_demand_base):
+                    continue
 
-                    trade_plan = self.trade_predictor.generate_trade_plan(
-                        contract_name=contract_str,
-                        current_ltp=last_price,
-                        old_ltp=old_p,
-                        one_min_pct_change=0.0,
-                        day_pct_change=pct_chg,
-                        oi_change=oi_change,
-                        volume=volume,
-                        spot_price=spot_price,
-                        atm_strike=atm_strike,
-                        db=db
-                    )
+                contract_str = f"{symbol} {strike} {opt_type}"
+                key = f"{strike}_{opt_type}"
+                self._seed_sanity_baseline(contract_str, key, prev_snapshot, db)
 
-                    if trade_plan.score >= 75.0:
-                        setups.append({
-                            "symbol": symbol,
-                            "strike": strike,
-                            "option_type": opt_type,
-                            "contract": contract_str,
-                            "old_premium": old_p,
-                            "new_premium": last_price,
-                            "pct_change": 0.0,
-                            "day_pct_change": round(pct_chg, 2),
-                            "oi_change": oi_change,
-                            "volume": volume,
-                            "interval_volume": volume,
-                            "volume_unit": "contracts",
-                            "spot_price": spot_price,
-                            "data_source": option_chain.get("data_source", "live"),
-                            "timestamp": get_current_utc_time().isoformat(),
-                            "trade_plan": trade_plan,
-                            "setup_type": trade_plan.setup_name,
-                            "entry_point": trade_plan.plan_a.entry_price,
-                            "stop_loss": trade_plan.plan_a.stop_loss,
-                            "target_1": trade_plan.plan_a.targets[0].target_price if len(trade_plan.plan_a.targets) > 0 else trade_plan.plan_a.entry_price * 1.15,
-                            "target_2": trade_plan.plan_a.targets[1].target_price if len(trade_plan.plan_a.targets) > 1 else trade_plan.plan_a.entry_price * 1.30,
-                            "target_3": trade_plan.plan_a.targets[2].target_price if len(trade_plan.plan_a.targets) > 2 else trade_plan.plan_a.entry_price * 1.50,
-                            "risk_pts": trade_plan.plan_a.risk_points,
-                            "reward_pts": round(trade_plan.plan_a.targets[1].target_price - trade_plan.plan_a.entry_price, 2) if len(trade_plan.plan_a.targets) > 1 else 10.0,
-                            "risk_reward": trade_plan.plan_a.risk_reward_ratio,
-                            "trade_score": trade_plan.score,
-                            "trade_rationale": trade_plan.rationale,
-                            "pullback_entry": trade_plan.plan_b.entry_price if trade_plan.plan_b else None,
-                            "pullback_sl": trade_plan.plan_b.stop_loss if trade_plan.plan_b else None,
-                            "pullback_zone_low": trade_plan.plan_b.entry_zone_low if trade_plan.plan_b else None,
-                            "pullback_zone_high": trade_plan.plan_b.entry_zone_high if trade_plan.plan_b else None
-                        })
+                passed, block_reason, gate_meta = self._evaluate_contract_gates(
+                    opt_data=opt_data,
+                    symbol=symbol,
+                    strike=strike,
+                    opt_type=opt_type,
+                    spot_price=spot_price,
+                    option_chain=option_chain,
+                    default_expiry_str=default_expiry_str,
+                    data_source=data_source,
+                    source_volume_unit=source_volume_unit,
+                    db=db,
+                )
+                if not passed:
+                    logger.debug(f"Blocked {contract_str} in scan_active_setups: {block_reason}")
+                    option_chain.setdefault("_blocked_candidates", []).append({
+                        "contract": contract_str,
+                        "symbol": symbol,
+                        "option_type": opt_type,
+                        "spot_price": spot_price,
+                        "price": last_price,
+                        "reason": block_reason,
+                    })
+                    continue
+
+                dte_val = gate_meta.get("dte")
+                dte_warning = gate_meta.get("dte_warning")
+                spread_pct = gate_meta.get("spread_pct")
+                iv_float, iv_warning = self._compute_iv_warning(symbol, opt_data, iv_warn_mult)
+                old_p = round(last_price / (1.0 + pct_chg / 100.0), 2) if pct_chg != -100 else last_price
+                opt_candles = option_candles_map.get(contract_str)
+
+                trade_plan = self.trade_predictor.generate_trade_plan(
+                    contract_name=contract_str,
+                    current_ltp=last_price,
+                    old_ltp=old_p,
+                    one_min_pct_change=0.0,
+                    day_pct_change=pct_chg,
+                    oi_change=oi_change,
+                    volume=volume,
+                    spot_price=spot_price,
+                    atm_strike=atm_strike,
+                    db=db,
+                    option_candles=opt_candles,
+                    dte=dte_val,
+                    dte_warning=dte_warning,
+                    iv=iv_float,
+                    iv_warning=iv_warning,
+                    spot_df=spot_df,
+                    spot_trend_aligned=spot_trend_aligned,
+                    spot_adx=spot_adx,
+                )
+
+                if trade_plan.score >= 75.0:
+                    setups.append({
+                        "symbol": symbol,
+                        "strike": strike,
+                        "option_type": opt_type,
+                        "contract": contract_str,
+                        "symboltoken": opt_data.get("symboltoken"),
+                        "tradingsymbol": opt_data.get("tradingsymbol"),
+                        "bidprice": opt_data.get("bidprice"),
+                        "askprice": opt_data.get("askprice"),
+                        "open_interest": oi,
+                        "old_premium": old_p,
+                        "new_premium": last_price,
+                        "pct_change": 0.0,
+                        "day_pct_change": round(pct_chg, 2),
+                        "oi_change": oi_change,
+                        "volume": volume,
+                        "interval_volume": volume,
+                        "volume_unit": "contracts",
+                        "spot_price": spot_price,
+                        "data_source": data_source,
+                        "timestamp": get_current_utc_time().isoformat(),
+                        "dte": dte_val,
+                        "dte_warning": dte_warning,
+                        "spread_pct": spread_pct,
+                        "iv": iv_float,
+                        "iv_warning": iv_warning,
+                        "pullback_mode": trade_plan.pullback_mode,
+                        "extension_pct": trade_plan.extension_pct,
+                        "extension_atr": trade_plan.extension_atr,
+                        "strategy_version": strategy_ver,
+                        "trade_plan": trade_plan,
+                        "setup_type": trade_plan.setup_name,
+                        "entry_point": trade_plan.plan_a.entry_price,
+                        "stop_loss": trade_plan.plan_a.stop_loss,
+                        "target_1": trade_plan.plan_a.targets[0].target_price if len(trade_plan.plan_a.targets) > 0 else trade_plan.plan_a.entry_price * 1.15,
+                        "target_2": trade_plan.plan_a.targets[1].target_price if len(trade_plan.plan_a.targets) > 1 else trade_plan.plan_a.entry_price * 1.30,
+                        "target_3": trade_plan.plan_a.targets[2].target_price if len(trade_plan.plan_a.targets) > 2 else trade_plan.plan_a.entry_price * 1.50,
+                        "risk_pts": trade_plan.plan_a.risk_points,
+                        "reward_pts": round(trade_plan.plan_a.targets[1].target_price - trade_plan.plan_a.entry_price, 2) if len(trade_plan.plan_a.targets) > 1 else 10.0,
+                        "risk_reward": trade_plan.plan_a.risk_reward_ratio,
+                        "trade_score": trade_plan.score,
+                        "trade_rationale": trade_plan.rationale,
+                        "pullback_entry": trade_plan.plan_b.entry_price if trade_plan.plan_b else None,
+                        "pullback_sl": trade_plan.plan_b.stop_loss if trade_plan.plan_b else None,
+                        "pullback_zone_low": trade_plan.plan_b.entry_zone_low if trade_plan.plan_b else None,
+                        "pullback_zone_high": trade_plan.plan_b.entry_zone_high if trade_plan.plan_b else None,
+                    })
 
         setups.sort(key=lambda x: x["trade_score"], reverse=True)
         return setups[:3]

@@ -307,7 +307,7 @@ def test_daily_1545_v3_summary_only_counts_v3(test_db):
 
     with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": ""}), \
          patch("worker.daily_summary.send_telegram_alert", return_value=12345) as mock_tg:
-        out = run_daily_v3_summary_job(db=test_db, target_date_ist=target_ist_date)
+        out = run_daily_v3_summary_job(db=test_db, target_date_ist=target_ist_date, strategy_version="v3")
         assert out["dispatched_count"] == 1
         assert mock_tg.call_count == 1
 

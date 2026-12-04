@@ -91,7 +91,7 @@ class TradePlan(BaseModel):
     pullback_mode: str = "STANDARD_38_50"
     extension_pct: Optional[float] = None
     extension_atr: Optional[float] = None
-    strategy_version: str = "v3"
+    strategy_version: str = "v3.1"
     detected_time_utc: datetime = Field(default_factory=get_current_utc_time)
 
 
@@ -574,7 +574,7 @@ class OptionTradePredictor:
         sl_k = get_system_setting_float("option_sl_atr_multiplier", 1.8, db=db)
         sl_max_cap_pct = get_system_setting_float("option_sl_max_cap_pct", 12.0, db=db)
         strong_adx_thresh = get_system_setting_float("adx_strong_trend_threshold", 25.0, db=db)
-        strategy_ver = get_system_setting_str("strategy_version", "v3", db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
 
         ext_pct, ext_atr, opt_vwap = compute_option_extension(ltp, option_candles)
         adx_val = float(spot_adx) if spot_adx is not None else (calculate_adx(spot_df, 14) if spot_df is not None else 0.0)
