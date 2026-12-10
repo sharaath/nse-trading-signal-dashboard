@@ -45,6 +45,21 @@ chain_provider = NSEOptionChainProvider()
 momentum_detector = OptionMomentumDetector(min_pct_change=4.0, strikes_around_atm=3)
 IST = ZoneInfo("Asia/Kolkata")
 
+def _resolve_session_day_open(spot_df) -> float:
+    """Returns the current IST session's opening price from multi-day spot history."""
+    if hasattr(spot_df, "index") and hasattr(spot_df.index, "tz_localize") and len(spot_df) > 0:
+        try:
+            idx = spot_df.index
+            idx_ist = idx.tz_localize("UTC").tz_convert(IST) if idx.tz is None else idx.tz_convert(IST)
+            latest_date = idx_ist[-1].date()
+            session_bars = spot_df[idx_ist.date == latest_date]
+            if not session_bars.empty:
+                return float(session_bars.iloc[0]["Open"])
+        except Exception:
+            pass
+    return float(spot_df.iloc[0]["Open"])
+
+
 def check_spot_structural_confluence(symbol: str, option_type: str, spot_price: float, db: Optional[Session] = None) -> Tuple[bool, str]:
     """
     Validates that the underlying spot index confirms active ICT/SMC market structure
@@ -66,7 +81,7 @@ def check_spot_structural_confluence(symbol: str, option_type: str, spot_price: 
         if spot_df is None or spot_df.empty or len(spot_df) < 10:
             return True, "Spot data buffer insufficient; proceeding with momentum guardrails"
 
-        day_open = float(spot_df.iloc[0]["Open"])
+        day_open = _resolve_session_day_open(spot_df)
         curr_spot = float(spot_df.iloc[-1]["Close"]) if spot_price <= 0 else spot_price
 
         futures_df = None

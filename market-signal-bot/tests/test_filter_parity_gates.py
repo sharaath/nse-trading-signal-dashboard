@@ -168,7 +168,7 @@ def test_passes_all_gates_direct_per_gate_enforcement(test_db, gate):
         ok, reason = passes_all_gates(contract, ctx)
         assert not ok and "TICK_SANITY_FAILED" in reason
     elif gate == "daily_cap_cooldown":
-        with patch("signals.option_gates.get_current_utc_time", return_value=in_hours_ist.astimezone(timezone.utc)):
+        with patch("worker.option_scanner.get_current_utc_time", return_value=in_hours_ist.astimezone(timezone.utc)):
             record_alert_dispatched("NIFTY 25900 PE", 150.0, db=test_db)
         ctx["now_utc"] = in_hours_ist.astimezone(timezone.utc) + timedelta(seconds=10)
         ok, reason = passes_all_gates(contract, ctx)
@@ -540,3 +540,36 @@ def test_setup_source_tracking_alerts_trades_analytics_and_daily_summary(test_db
     assert "By Setup Source:" in summary_msg
     assert "ONE_MIN_SPIKE" in summary_msg
     assert "DAY_CHANGE_SCAN" in summary_msg
+
+
+def test_spot_confluence_uses_today_session_open_on_multiday_history(test_db):
+    """Reproduces Dec 10 bug: prior day's open (25726.9) < current spot (25862.5) < today open (25891.15)."""
+    from worker.option_scanner import check_spot_structural_confluence
+
+    prev_bars = pd.date_range("2026-12-07 09:15+05:30", periods=10, freq="15min")
+    today_bars = pd.date_range("2026-12-10 09:15+05:30", periods=8, freq="15min")
+    idx = prev_bars.append(today_bars)
+
+    prev_closes = [25726.9] + [25915.0] * 9
+    today_closes = [25891.15, 25895.0, 25892.0, 25888.0, 25882.0, 25875.0, 25868.0, 25862.5]
+    closes = prev_closes + today_closes
+    opens = [25726.9] + prev_closes[:-1] + [25891.15] + today_closes[:-1]
+
+    spot_df = pd.DataFrame(
+        {
+            "Open": opens,
+            "High": [max(o, c) + 5.0 for o, c in zip(opens, closes)],
+            "Low": [min(o, c) - 5.0 for o, c in zip(opens, closes)],
+            "Close": closes,
+            "Volume": [10000] * len(closes),
+        },
+        index=idx,
+    )
+    fake_prov = type("FakeProv", (), {"get_history": lambda self, s: spot_df})()
+
+    with patch("worker.option_scanner.get_data_provider", return_value=fake_prov):
+        ok_pe, reason_pe = check_spot_structural_confluence("NIFTY", "PE", 25862.5, db=test_db)
+        ok_ce, _ = check_spot_structural_confluence("NIFTY", "CE", 25862.5, db=test_db)
+
+    assert ok_pe is True, f"PE should confirm bearish below today's open 25891.15: {reason_pe}"
+    assert ok_ce is False
