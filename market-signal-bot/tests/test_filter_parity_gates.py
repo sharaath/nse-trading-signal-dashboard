@@ -573,3 +573,30 @@ def test_spot_confluence_uses_today_session_open_on_multiday_history(test_db):
 
     assert ok_pe is True, f"PE should confirm bearish below today's open 25891.15: {reason_pe}"
     assert ok_ce is False
+
+
+def test_skip_midday_chop_setting_controls_midday_window(test_db):
+    midday_ist = datetime(2026, 12, 10, 11, 35, 0, tzinfo=IST)
+    contract = _make_valid_option_contract()
+    ctx = {
+        "db": test_db,
+        "symbol": "NIFTY",
+        "option_type": "CE",
+        "spot_price": 25850.0,
+        "data_source": "live",
+        "volume_unit": "contracts",
+        "allow_simulated": False,
+        "enforce_market_hours": True,
+        "enforce_signal_window": True,
+        "now_ist": midday_ist,
+    }
+    with patch.dict("os.environ", {"FORCE_SCAN": "false", "ALLOW_OUTSIDE_MARKET_HOURS": "false"}):
+        # Default skip_midday_chop=false allows 11:35 IST scanning
+        ok_open, _ = passes_all_gates(contract, dict(ctx))
+        assert ok_open is True
+
+        # Setting skip_midday_chop=true blocks 11:35 IST scanning
+        _set_setting(test_db, "skip_midday_chop", "true")
+        ok_blocked, reason = passes_all_gates(contract, dict(ctx))
+        assert ok_blocked is False
+        assert "OUTSIDE_SIGNAL_WINDOW" in reason

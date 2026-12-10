@@ -231,11 +231,19 @@ def passes_all_gates(
 
         if ctx.get("enforce_signal_window", True):
             signal_hours_fn = ctx.get("is_signal_allowed_hours_fn") or is_signal_allowed_hours
+            skip_midday_cfg = ctx.get("skip_midday_chop")
+            skip_midday = (
+                bool(skip_midday_cfg)
+                if skip_midday_cfg is not None
+                else get_system_setting_bool("skip_midday_chop", False, db=db)
+            )
             if not signal_hours_fn(
                 as_of=now_ist,
                 check_force=bool(explicit_test or (resolved_src == "test")),
+                skip_midday_chop=skip_midday,
             ):
-                return False, "OUTSIDE_SIGNAL_WINDOW: outside 09:45-11:15 / 13:15-14:30 IST"
+                window_desc = "09:45-11:15 / 13:15-14:30 IST" if skip_midday else "09:30-14:30 IST"
+                return False, f"OUTSIDE_SIGNAL_WINDOW: outside {window_desc}"
 
     # 3. Tick price sanity check
     min_valid_price = get_system_setting_float("tick_min_valid_price", 0.05, db=db)

@@ -528,27 +528,32 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
         logger.info(f"Option scan blocked ({gate_reason}). Alerts and paper trades require 09:15-15:30 IST.")
         return
 
-    # Enforce strict signal execution window: 09:30 AM to 02:30 PM (14:30) IST
-    if not is_signal_allowed_hours(as_of=ist_now, check_force=explicit_test_flag or (gate_data_source == "test")):
-        if ist_now.weekday() >= 5:
-            logger.info(f"Weekend ({ist_now.strftime('%A')}). Option momentum scan skipped.")
-        elif ist_now.hour * 60 + ist_now.minute < (9 * 60 + 30):
-            logger.info(f"Opening range settling ({ist_now.strftime('%H:%M:%S IST')} < 09:30). Signal generation paused.")
-        elif ist_now.hour * 60 + ist_now.minute > (14 * 60 + 30):
-            logger.info(f"Late-session blackout ({ist_now.strftime('%H:%M:%S IST')} > 14:30). New signals paused to prevent EOD squareoff.")
-        else:
-            logger.info(f"Outside active signal window ({ist_now.strftime('%H:%M:%S IST')}). Option scan skipped.")
-        return
-
-    logger.info(f"Executing fast-option trade scan at {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')} [gate={gate_data_source}]...")
     db = SessionLocal()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
 
     symbols_to_scan = ["NIFTY", "BANKNIFTY"]
     data_provider = get_data_provider()
-    strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
 
     try:
+        # Enforce active signal execution window (respecting configurable skip_midday_chop)
+        skip_midday = get_system_setting_bool("skip_midday_chop", False, db=db)
+        if not is_signal_allowed_hours(
+            as_of=ist_now,
+            check_force=explicit_test_flag or (gate_data_source == "test"),
+            skip_midday_chop=skip_midday,
+        ):
+            if ist_now.weekday() >= 5:
+                logger.info(f"Weekend ({ist_now.strftime('%A')}). Option momentum scan skipped.")
+            elif ist_now.hour * 60 + ist_now.minute < (9 * 60 + 30):
+                logger.info(f"Opening range settling ({ist_now.strftime('%H:%M:%S IST')} < 09:30). Signal generation paused.")
+            elif ist_now.hour * 60 + ist_now.minute > (14 * 60 + 30):
+                logger.info(f"Late-session blackout ({ist_now.strftime('%H:%M:%S IST')} > 14:30). New signals paused to prevent EOD squareoff.")
+            else:
+                logger.info(f"Outside active signal window ({ist_now.strftime('%H:%M:%S IST')}). Option scan skipped.")
+            return
+
+        logger.info(f"Executing fast-option trade scan at {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')} [gate={gate_data_source}]...")
+        strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
         for symbol in symbols_to_scan:
             chain = chain_provider.fetch_option_chain(symbol)
             raw_source = str(chain.get("data_source", "live")).lower()

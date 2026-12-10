@@ -33,7 +33,7 @@ from signals.market_hours import (
     get_current_ist_time,
     resolve_execution_gate,
 )
-from config.system_settings import get_system_setting_str, get_system_setting_float
+from config.system_settings import get_system_setting_str, get_system_setting_float, get_system_setting_bool
 from signals.market_structure import MarketStructureMonitor
 
 import logging
@@ -698,7 +698,7 @@ def run_market_scan():
         sig = analysis['signal']
         
         # Enforce strict signal window (09:30 - 14:30 IST) to allow opening 15m to settle and prevent EOD truncation
-        if not is_signal_allowed_hours():
+        if not is_signal_allowed_hours(skip_midday_chop=get_system_setting_bool("skip_midday_chop", False, db=db)):
             sig = "HOLD"
             analysis["reject_reason"] = "OUTSIDE ACTIVE SIGNAL WINDOW (09:30 - 14:30 IST)"
             analysis["reason"] = "OUTSIDE 09:30-14:30 SIGNAL WINDOW"

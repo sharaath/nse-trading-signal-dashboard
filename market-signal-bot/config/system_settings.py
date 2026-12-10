@@ -35,6 +35,7 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "dte_warn_threshold": "1",
     "skip_expiry_day": "false",
     "skip_day_before_expiry": "false",
+    "skip_midday_chop": "false",
     "max_spread_pct": "2.0",
     "min_option_oi": "10000",
     "iv_warn_multiplier": "1.3",
