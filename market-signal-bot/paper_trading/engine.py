@@ -594,8 +594,35 @@ class PaperTradingManager:
             logger.warning(f"[GAP_RECONCILE_UNAVAILABLE] Trade #{trade.id} flagged DATA_GAP_BLIND (1m candles missing).")
             return "DATA_GAP_BLIND"
 
+        partials_executed = False
+
+        def _book_gap_partial(
+            trigger_label: str,
+            target_price: float,
+            fraction: float,
+            new_sl_floor: float,
+            bar_time: datetime,
+        ) -> None:
+            nonlocal partials_executed
+            qty_slice = int((trade.initial_qty or trade.qty) * fraction)
+            if qty_slice <= 0 or qty_slice > trade.qty:
+                qty_slice = trade.qty // 2
+            lvl = round(float(target_price), 2)
+            if qty_slice > 0:
+                self._apply_slice_costs_and_pnl(trade, lvl, qty_slice)
+                trade.stop_loss = round(max(float(trade.stop_loss or 0.0), float(new_sl_floor)), 2)
+                partials_executed = True
+                self._append_trade_event(trade, {
+                    "event": "GAP_RECONCILED_PARTIAL",
+                    "trigger": trigger_label,
+                    "level": lvl,
+                    "qty": qty_slice,
+                    "new_stop_loss": trade.stop_loss,
+                    "candle_time": bar_time.isoformat(),
+                })
+
         for bar_ts, bar_high, bar_low in gap_bars:
-            # 1. Conservative intrabar check: SL first
+            # 1. Conservative intrabar check: current SL (initial or trailed) evaluated before targets
             if trade.stop_loss and bar_low <= float(trade.stop_loss):
                 level = round(float(trade.stop_loss), 2)
                 base_reason = "TRAILED_SL_EXIT" if trade.partial_exit_1 else "SL_EXIT"
@@ -603,7 +630,8 @@ class PaperTradingManager:
                 if not trade.partial_exit_1:
                     trade.outcome_status = "SL_HIT"
                 trade.slippage_r = 0.0
-                self._apply_slice_costs_and_pnl(trade, level, trade.qty)
+                if trade.qty > 0:
+                    self._apply_slice_costs_and_pnl(trade, level, trade.qty)
                 self._finalize_trade_close(trade, exit_reason, level, bar_ts)
                 trade.audit_flag = self._append_audit_flag(trade.audit_flag, "GAP_RECONCILED")
                 trade.active_gap_started_at = None
@@ -624,22 +652,28 @@ class PaperTradingManager:
                     )
                 return "SL_RECONCILED"
 
-            # 2. Target check (highest un-hit target touched on bar)
-            target_candidates = []
-            if trade.target_3 and float(trade.target_3) > 0:
-                target_candidates.append(("T3_HIT", float(trade.target_3)))
-            if trade.target_2 and not trade.partial_exit_2 and float(trade.target_2) > 0:
-                target_candidates.append(("T2_HIT", float(trade.target_2)))
-            if trade.target_1 and not trade.partial_exit_1 and float(trade.target_1) > 0:
-                target_candidates.append(("T1_HIT", float(trade.target_1)))
+            # 2. Sequential target progression on bar: T1 (40% + SL->BE) -> T2 (30% + SL->T1) -> T3 (close remaining)
+            if not trade.partial_exit_1 and trade.target_1 and float(trade.target_1) > 0 and bar_high >= float(trade.target_1):
+                trade.partial_exit_1 = True
+                trade.outcome_status = "T1_HIT"
+                _book_gap_partial("T1_PARTIAL", float(trade.target_1), 0.40, float(trade.entry_price or 0.0), bar_ts)
 
-            hit_target = next(((out_s, lvl) for out_s, lvl in target_candidates if bar_high >= lvl), None)
-            if hit_target is not None:
-                out_s, level = hit_target
-                level = round(level, 2)
+            if trade.partial_exit_1 and not trade.partial_exit_2 and trade.target_2 and float(trade.target_2) > 0 and bar_high >= float(trade.target_2):
+                trade.partial_exit_2 = True
+                trade.outcome_status = "T2_HIT"
+                _book_gap_partial("T2_PARTIAL", float(trade.target_2), 0.30, float(trade.target_1 or trade.entry_price or 0.0), bar_ts)
+
+            if (trade.partial_exit_2 and trade.target_3 and float(trade.target_3) > 0 and bar_high >= float(trade.target_3)) or trade.qty <= 0:
+                if trade.target_3 and float(trade.target_3) > 0 and bar_high >= float(trade.target_3):
+                    out_s = "T3_HIT"
+                    level = round(float(trade.target_3), 2)
+                else:
+                    out_s = trade.outcome_status or "T2_HIT"
+                    level = round(float(trade.target_2 or trade.target_1 or trade.entry_price or 0.0), 2)
                 exit_reason = "TP_EXIT_GAP_RECONCILED"
                 trade.outcome_status = out_s
-                self._apply_slice_costs_and_pnl(trade, level, trade.qty)
+                if trade.qty > 0:
+                    self._apply_slice_costs_and_pnl(trade, level, trade.qty)
                 self._finalize_trade_close(trade, exit_reason, level, bar_ts)
                 trade.audit_flag = self._append_audit_flag(trade.audit_flag, "GAP_RECONCILED")
                 trade.active_gap_started_at = None
@@ -661,6 +695,18 @@ class PaperTradingManager:
                 return "TP_RECONCILED"
 
         trade.active_gap_started_at = None
+        if partials_executed:
+            trade.audit_flag = self._append_audit_flag(trade.audit_flag, "GAP_RECONCILED")
+            self._append_trade_event(trade, {
+                "event": "GAP_RECONCILED_PARTIALS_ONLY",
+                "timestamp": gap_end_utc.isoformat(),
+                "bars_checked": len(gap_bars),
+                "remaining_qty": trade.qty,
+                "trailed_stop_loss": trade.stop_loss,
+            })
+            db.commit()
+            return "PARTIAL_RECONCILED"
+
         self._append_trade_event(trade, {
             "event": "GAP_RECONCILED_NO_HIT",
             "timestamp": gap_end_utc.isoformat(),

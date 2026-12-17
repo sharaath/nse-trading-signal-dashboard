@@ -324,7 +324,7 @@ def test_data_gap_blind_excluded_from_analytics(test_db):
     "case_name,candle_high,candle_low,expected_exit_reason,expected_outcome,expected_flag",
     [
         ("sl_hit", 205.0, 178.0, "SL_EXIT_GAP_RECONCILED", "SL_HIT", "GAP_RECONCILED"),
-        ("target_hit", 252.0, 198.0, "TP_EXIT_GAP_RECONCILED", "T2_HIT", "GAP_RECONCILED"),
+        ("target_hit", 295.0, 198.0, "TP_EXIT_GAP_RECONCILED", "T3_HIT", "GAP_RECONCILED"),
     ],
 )
 def test_gap_reconciliation_closes_on_sl_or_target_with_suffix(
@@ -518,3 +518,103 @@ def test_feed_outage_over_2_minutes_alerts_recovery_and_summary(test_db):
     assert "Feed Outages (>2m):" in msg
     assert "3m 20s" in msg
     RUNTIME_TELEMETRY.reset()
+
+
+def test_gap_reconciliation_trade_298_t1_then_breakeven(test_db):
+    """Trade 298 (NIFTY 25550 CE) 1m candles (11:53-12:17 IST): 11:56 hits T1 (219.42),
+    moving SL to breakeven (208.24); 12:00 low (207.90) triggers TRAILED_SL_EXIT_GAP_RECONCILED
+    before 12:04 hits T2 (233.52)."""
+    from signals.market_hours import IST
+
+    entry_ist = datetime(2026, 12, 17, 11, 53, 57, tzinfo=IST)
+    gap_start_utc = datetime(2026, 12, 17, 11, 54, 0, tzinfo=IST).astimezone(timezone.utc)
+    gap_end_utc = datetime(2026, 12, 17, 12, 17, 0, tzinfo=IST).astimezone(timezone.utc)
+
+    trade = PaperTrade(
+        symbol="^NSEI",
+        direction="BUY_CALL",
+        option_contract="NIFTY 25550 CE",
+        qty=65,
+        initial_qty=65,
+        entry_price=208.24,
+        current_price=208.24,
+        stop_loss=197.8,
+        target_1=219.42,
+        target_2=233.52,
+        target_3=249.5,
+        trailing_stop=197.8,
+        risk_points=9.4,
+        slippage_pct=0.5,
+        status="ACTIVE",
+        data_source="live",
+        strategy_version="v3.2",
+        entry_time=entry_ist.astimezone(timezone.utc),
+        active_gap_started_at=gap_start_utc,
+    )
+    test_db.add(trade)
+    test_db.commit()
+    test_db.refresh(trade)
+
+    # Exact 1m candles for NIFTY22DEC2625550CE (2026-12-17 11:53-12:17 IST)
+    candles_raw = [
+        ("11:53", 203.9, 210.0, 203.0, 203.3, 5671),
+        ("11:54", 203.25, 206.4, 200.0, 203.1, 2647),
+        ("11:55", 203.1, 214.0, 199.45, 213.7, 5359),
+        ("11:56", 213.75, 221.0, 211.65, 216.85, 8110),
+        ("11:57", 216.75, 224.0, 214.85, 220.75, 5469),
+        ("11:58", 220.75, 222.5, 217.9, 219.55, 3216),
+        ("11:59", 220.35, 222.3, 211.8, 214.4, 3228),
+        ("12:00", 214.3, 217.5, 207.9, 212.4, 3390),
+        ("12:01", 211.75, 216.1, 209.5, 209.5, 2090),
+        ("12:02", 209.4, 215.65, 208.0, 209.95, 1963),
+        ("12:03", 209.95, 232.0, 209.7, 229.15, 7000),
+        ("12:04", 229.55, 235.9, 226.85, 229.55, 7099),
+        ("12:09", 231.2, 240.75, 230.1, 239.0, 3356),
+        ("12:15", 223.75, 227.9, 218.1, 221.3, 2146),
+        ("12:17", 221.5, 223.0, 219.0, 220.5, 1800),
+    ]
+    idx = pd.DatetimeIndex([datetime.strptime(f"2026-12-17 {t}", "%Y-%m-%d %H:%M").replace(tzinfo=IST) for t, *_ in candles_raw])
+    df = pd.DataFrame(
+        {
+            "Open": [r[1] for r in candles_raw],
+            "High": [r[2] for r in candles_raw],
+            "Low": [r[3] for r in candles_raw],
+            "Close": [r[4] for r in candles_raw],
+            "Volume": [r[5] for r in candles_raw],
+        },
+        index=idx,
+    )
+
+    fake_prov = type(
+        "FakeProvTrade298",
+        (),
+        {"get_option_candles_for_contract": lambda self, *a, **k: df},
+    )()
+
+    alerts = []
+    res = PaperTradingManager().reconcile_post_gap_candles(
+        db=test_db,
+        trade=trade,
+        gap_start_utc=gap_start_utc,
+        gap_end_utc=gap_end_utc,
+        provider=fake_prov,
+        notify_fn=alerts.append,
+    )
+    test_db.refresh(trade)
+
+    assert res == "SL_RECONCILED"
+    assert trade.status == "CLOSED"
+    assert trade.partial_exit_1 is True
+    assert trade.partial_exit_2 is False
+    assert trade.stop_loss == pytest.approx(208.24)
+    assert trade.exit_reason == "TRAILED_SL_EXIT_GAP_RECONCILED"
+    assert trade.exit_price == pytest.approx(208.24)
+    exit_utc = trade.exit_time.replace(tzinfo=timezone.utc) if trade.exit_time.tzinfo is None else trade.exit_time
+    assert exit_utc.astimezone(IST).strftime("%H:%M") == "12:00"
+    assert "GAP_RECONCILED" in (trade.audit_flag or "")
+    events = json.loads(trade.trade_events)
+    partial_ev = [e for e in events if e.get("event") == "GAP_RECONCILED_PARTIAL"]
+    assert len(partial_ev) == 1
+    assert partial_ev[0]["trigger"] == "T1_PARTIAL"
+    assert partial_ev[0]["new_stop_loss"] == pytest.approx(208.24)
+    assert len(alerts) == 1
