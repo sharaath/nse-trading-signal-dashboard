@@ -24,8 +24,9 @@ from signals.providers.angelone_rate_limiter import ANGEL_RATE_LIMITER, RUNTIME_
 from signals.engine import calculate_consensus_signal
 from signals.strike_selector import score_and_select_best_strike
 from paper_trading.engine import PaperTradingManager
-from worker.option_scanner import run_option_momentum_scan, check_spot_structural_confluence
+from worker.option_scanner import run_option_momentum_scan, check_spot_structural_confluence, chain_provider
 from signals.option_gates import passes_all_gates, log_blocked_contract_scan
+from signals.shadow_tracker import update_due_shadow_contracts
 from signals.market_hours import (
     is_market_open,
     is_market_hours,
@@ -806,7 +807,7 @@ def run_market_scan():
             indicators=analysis['indicators'],
             system_mode=system_mode,
             data_source=provider_src,
-            strategy_version=get_system_setting_str("strategy_version", "v3.1", db=db),
+            strategy_version=get_system_setting_str("strategy_version", "v3.2", db=db),
             
             # Decisions logs
             strategy_score=analysis.get('strategy_score', 0.0),
@@ -916,6 +917,8 @@ def run_market_scan():
                     strategy_score=float(analysis.get("strategy_score", 0.0) or 0.0),
                     ml_probability=float(analysis.get("ml_probability", 0.0) or 0.0),
                     trade_quality=float(analysis.get("trade_quality_score", 0.0) or 0.0),
+                    price=opt_entry,
+                    source_path="market_scan",
                 )
                 continue
 
@@ -983,7 +986,7 @@ def run_market_scan():
                 reason=analysis['reason'],
                 system_mode=system_mode,
                 data_source=effective_src,
-                strategy_version=get_system_setting_str("strategy_version", "v3.1", db=db),
+                strategy_version=get_system_setting_str("strategy_version", "v3.2", db=db),
                 
                 # Detailed execution metrics
                 signal_price=sig_price,
@@ -1207,12 +1210,24 @@ def main():
             from worker.daily_summary import run_daily_v3_summary_job
             run_daily_v3_summary_job()
 
+        def run_shadow_price_tracker():
+            if not is_market_open():
+                return
+            db_shadow = SessionLocal()
+            try:
+                update_due_shadow_contracts(db_shadow, chain_provider.fetch_option_chain)
+            except Exception as ex:
+                logger.warning(f"Shadow price tracker error: {ex}")
+            finally:
+                db_shadow.close()
+
         scheduler.add_job(daily_angel_session_refresh, 'cron', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
         scheduler.add_job(run_daily_summary_1545, 'cron', day_of_week='mon-fri', hour=15, minute=45, timezone=IST)
         scheduler.add_job(run_daily_snapshot_cleanup, 'cron', day_of_week='mon-fri', hour=16, minute=0, timezone=IST)
         scheduler.add_job(run_market_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
         scheduler.add_job(run_option_momentum_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
         scheduler.add_job(run_market_structure_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
+        scheduler.add_job(run_shadow_price_tracker, 'interval', minutes=1, next_run_time=datetime.now(IST))
         # High-frequency active trade monitor runs every 3 seconds
         scheduler.add_job(monitor_active_trades_tick, 'interval', seconds=3, next_run_time=datetime.now(IST))
         scheduler.start()

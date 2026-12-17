@@ -266,7 +266,7 @@ class OptionMomentumDetector:
 
         # Config-driven Phase 3+ settings
         iv_warn_mult = get_system_setting_float("iv_warn_multiplier", 1.3, db=db)
-        strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3.2", db=db)
 
         chain_expiry_dates = records.get("expiryDates") or []
         default_expiry_str = chain_expiry_dates[0] if chain_expiry_dates else None
@@ -322,6 +322,8 @@ class OptionMomentumDetector:
                             "option_type": opt_type,
                             "spot_price": spot_price,
                             "price": last_price,
+                            "symboltoken": opt_data.get("symboltoken"),
+                            "source_path": "detect_momentum",
                             "reason": block_reason,
                         })
                     continue
@@ -481,7 +483,7 @@ class OptionMomentumDetector:
         chain_expiry_dates = records.get("expiryDates") or []
         default_expiry_str = chain_expiry_dates[0] if chain_expiry_dates else None
         iv_warn_mult = get_system_setting_float("iv_warn_multiplier", 1.3, db=db)
-        strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3.2", db=db)
         min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
         spot_df = option_chain.get("_spot_df")
         spot_adx = option_chain.get("_spot_adx")
@@ -543,6 +545,8 @@ class OptionMomentumDetector:
                         "option_type": opt_type,
                         "spot_price": spot_price,
                         "price": last_price,
+                        "symboltoken": opt_data.get("symboltoken"),
+                        "source_path": "scan_active_setups",
                         "reason": block_reason,
                     })
                     continue

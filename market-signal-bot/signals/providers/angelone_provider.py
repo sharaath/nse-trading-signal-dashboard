@@ -1,8 +1,10 @@
 import os
+import re
 import time
 import inspect
 import threading
 import logging
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import pandas as pd
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List
@@ -82,9 +84,11 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         self.is_realtime = True
         self.reconnect_attempts = 0
         self._reconnecting = False
+        self._pending_reconnect = False
         self._reconnect_lock = threading.Lock()
         self._stop_reconnect = threading.Event()
         self._ws_thread = None
+        self._ws_generation = 0
         self.max_reconnect_delay = 30
         self.base_reconnect_delay = 2
         self.settle_reconnect_delay = 1.5
@@ -228,7 +232,8 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             self._start_ws_simulation()
 
     def _close_existing_socket(self):
-        """Gracefully and completely terminates existing socket and background thread to prevent duplicate connections and HTTP 429."""
+        """Gracefully and completely terminates existing socket and invalidates stale callbacks to prevent duplicate connections and HTTP 429."""
+        self._ws_generation += 1
         old_ws = self.smart_ws
         old_thread = self._ws_thread
         self.smart_ws = None
@@ -273,9 +278,13 @@ class AngelOneMarketDataProvider(MarketDataProvider):
     def _schedule_reconnect(self):
         """Schedules reconnection with exponential backoff in a separate supervisor thread, ensuring only a single supervisor runs."""
         with self._reconnect_lock:
-            if self._reconnecting or self._stop_reconnect.is_set():
+            if self._stop_reconnect.is_set():
+                return
+            if self._reconnecting:
+                self._pending_reconnect = True
                 return
             self._reconnecting = True
+            self._pending_reconnect = False
 
         def reconnect_worker():
             try:
@@ -319,8 +328,14 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             except Exception as e:
                 self._record_ws_event("RECONNECT_FAILED", f"Reconnect worker error: {e}", level="error")
             finally:
+                retry_now = False
                 with self._reconnect_lock:
                     self._reconnecting = False
+                    if self._pending_reconnect and not self.websocket_connected and not self._stop_reconnect.is_set():
+                        self._pending_reconnect = False
+                        retry_now = True
+                if retry_now:
+                    self._schedule_reconnect()
 
         reconnect_thread = threading.Thread(target=reconnect_worker, daemon=True)
         reconnect_thread.start()
@@ -328,11 +343,34 @@ class AngelOneMarketDataProvider(MarketDataProvider):
     def _init_live_websocket(self, auth_token: str = None):
         """Starts background WebSocket streaming for Nifty & Bank Nifty ticks."""
         try:
-            # Guarantee previous socket is terminated before opening a new one
+            # Guarantee previous socket is terminated and generation advanced before opening a new one
             self._close_existing_socket()
+            gen = self._ws_generation
 
             token_to_use = auth_token or (self.jwt_token.replace("Bearer ", "").strip() if self.jwt_token else "")
+            try:
+                # Disable SmartWebSocketV2's nested retry sleeps so our single supervisor controls backoff & session refresh
+                local_ws = SmartWebSocketV2(
+                    auth_token=token_to_use,
+                    api_key=self.api_key,
+                    client_code=self.client_code,
+                    feed_token=self.feed_token,
+                    max_retry_attempt=0,
+                )
+            except TypeError:
+                local_ws = SmartWebSocketV2(
+                    auth_token=token_to_use,
+                    api_key=self.api_key,
+                    client_code=self.client_code,
+                    feed_token=self.feed_token,
+                )
+
+            def _is_active_ws() -> bool:
+                return (gen == self._ws_generation) and (self.smart_ws is local_ws)
+
             def on_data(wsapp, message):
+                if not _is_active_ws():
+                    return
                 try:
                     if isinstance(message, dict):
                         token = message.get("token")
@@ -366,6 +404,8 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     logger.error(f"Error parsing Angel One tick: {ex}")
 
             def on_open(wsapp):
+                if not _is_active_ws():
+                    return
                 was_reconnecting = self.reconnect_attempts > 0
                 self.websocket_connected = True
                 self.reconnect_attempts = 0
@@ -379,39 +419,54 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     {"exchangeType": 3, "tokens": ["99919000"]}
                 ]
                 try:
-                    self.smart_ws.subscribe("correlation_id_1", 1, token_list)
+                    local_ws.subscribe("correlation_id_1", 1, token_list)
                     logger.info("[WEBSOCKET_RESUBSCRIBED] Subscribed to Nifty 50, Bank Nifty, and SENSEX index tokens.")
                 except Exception as sub_err:
                     logger.warning(f"Failed to subscribe to BSE tokens: {sub_err}. Falling back to NSE tokens.")
-                    self.smart_ws.subscribe("correlation_id_1", 1, [{"exchangeType": 1, "tokens": ["99926000", "99926009"]}])
+                    local_ws.subscribe("correlation_id_1", 1, [{"exchangeType": 1, "tokens": ["99926000", "99926009"]}])
 
             def on_close(wsapp, *args, **kwargs):
+                if not _is_active_ws():
+                    return
                 self.websocket_connected = False
                 self._record_ws_event("DISCONNECTED", f"Angel One SmartWebSocketV2 closed (args={args}).", level="warning")
                 self._schedule_reconnect()
 
             def on_error(wsapp, error):
-                err_str = str(error)
+                if not _is_active_ws():
+                    return
+                err_str = f"{wsapp}: {error}" if error else str(wsapp)
                 self._record_ws_event("ERROR", f"Angel One SmartWebSocketV2 error: {err_str}", level="error")
                 if "Max retry attempt reached" in err_str or "Connection closed" in err_str or "closed" in err_str.lower():
                     self.websocket_connected = False
                     self._record_ws_event("DISCONNECTED", f"SmartWebSocketV2 disconnected on error: {err_str}", level="warning")
                     self._schedule_reconnect()
 
-            self.smart_ws = SmartWebSocketV2(
-                auth_token=token_to_use,
-                api_key=self.api_key,
-                client_code=self.client_code,
-                feed_token=self.feed_token
-            )
-            self.smart_ws.on_data = on_data
-            self.smart_ws.on_open = on_open
-            self.smart_ws.on_close = on_close
-            self.smart_ws.on_error = on_error
+            self.smart_ws = local_ws
+            local_ws.on_data = on_data
+            local_ws.on_open = on_open
+            local_ws.on_close = on_close
+            local_ws.on_error = on_error
 
-            self._ws_thread = threading.Thread(target=self.smart_ws.connect, daemon=True)
+            def _run_ws_forever():
+                try:
+                    local_ws.connect()
+                except Exception as ws_ex:
+                    if _is_active_ws():
+                        self._record_ws_event("ERROR", f"SmartWebSocketV2 connect exception: {ws_ex}", level="error")
+                finally:
+                    # Guarantee supervisor re-creates WebSocket if connect() exits (including after max retry attempts)
+                    if _is_active_ws() and not self._stop_reconnect.is_set():
+                        self.websocket_connected = False
+                        self._record_ws_event(
+                            "DISCONNECTED",
+                            "SmartWebSocketV2 runner exited; supervisor scheduling fresh connection.",
+                            level="warning",
+                        )
+                        self._schedule_reconnect()
+
+            self._ws_thread = threading.Thread(target=_run_ws_forever, daemon=True)
             self._ws_thread.start()
-            self.websocket_connected = True
             logger.info("Angel One WebSocket background listener started.")
         except Exception as e:
             logger.warning(f"Error launching Angel One WebSocket: {e}. Falling back to simulation cache.")
@@ -637,6 +692,81 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         except Exception as e:
             logger.debug(f"Futures volume lookup skipped for {base_sym}: {e}")
         return pd.DataFrame()
+
+    def get_option_ltp_rest(
+        self,
+        option_contract: str,
+        symbol: str = "NIFTY",
+        timeout_seconds: float = 5.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Polls live option LTP via SmartAPI REST (`ltpData`) with explicit timeout handling.
+        Used as a fallback when WebSocket ticks are stale (> 30s) during open paper trades.
+        """
+        if not self.is_connected or not self.smart_client:
+            return None
+
+        m = re.match(r"^\s*([A-Z0-9_^-]+)\s+(\d+)\s+(CE|PE)\s*$", str(option_contract or "").upper())
+        if not m:
+            return None
+        base_sym, strike_str, opt_type = m.groups()
+        if base_sym in ("NSEI", "NIFTY50", "NIFTY"):
+            base_sym = "NIFTY"
+        elif base_sym in ("NSEBANK", "BANKNIFTY", "BANK_NIFTY"):
+            base_sym = "BANKNIFTY"
+        elif base_sym in ("BSESN", "SENSEX"):
+            base_sym = "SENSEX"
+        scrip_exch = "BFO" if base_sym == "SENSEX" else "NFO"
+
+        def _poll() -> Optional[Dict[str, Any]]:
+            from signals.option_chain_provider import NSEOptionChainProvider
+            scrips = NSEOptionChainProvider._angel_scrip_cache.get(base_sym, [])
+            if not scrips:
+                s_res = ANGEL_RATE_LIMITER.call(self.smart_client.searchScrip, scrip_exch, base_sym)
+                if s_res and s_res.get("status") and s_res.get("data"):
+                    scrips = s_res["data"]
+                    NSEOptionChainProvider._angel_scrip_cache[base_sym] = scrips
+
+            today_d = datetime.now(IST).date()
+            best_match = None
+            best_exp = None
+            for item in scrips:
+                ts = str(item.get("tradingsymbol", "")).upper()
+                mm = re.match(rf"^{base_sym}(\d{{2}}[A-Z]{{3}}\d{{2}}){strike_str}{opt_type}$", ts)
+                if not mm:
+                    continue
+                try:
+                    exp_d = datetime.strptime(mm.group(1), "%d%b%y").date()
+                    if exp_d >= today_d and (best_exp is None or exp_d < best_exp):
+                        best_exp = exp_d
+                        best_match = item
+                except Exception:
+                    continue
+
+            if not best_match:
+                return None
+
+            tok = str(best_match.get("symboltoken"))
+            tsym = str(best_match.get("tradingsymbol"))
+            res = ANGEL_RATE_LIMITER.call(self.smart_client.ltpData, scrip_exch, tsym, tok)
+            if res and res.get("status") and res.get("data"):
+                ltp_val = float(res["data"].get("ltp") or 0.0)
+                if ltp_val > 0.0:
+                    return {"ltp": ltp_val, "bid": 0.0, "source": "rest_ltp", "tradingsymbol": tsym}
+            return None
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_poll)
+        try:
+            return future.result(timeout=max(0.1, float(timeout_seconds)))
+        except FuturesTimeoutError:
+            logger.warning(f"REST LTP poll timed out after {timeout_seconds}s for {option_contract}")
+            return None
+        except Exception as ex:
+            logger.warning(f"REST LTP poll error for {option_contract}: {ex}")
+            return None
+        finally:
+            executor.shutdown(wait=False)
 
     def get_source_type(self) -> str:
         return "LIVE" if self.is_connected else "DATA UNAVAILABLE"

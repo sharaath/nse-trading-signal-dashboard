@@ -32,7 +32,7 @@ def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> b
 def build_daily_v3_summary(
     db: Session,
     target_date_ist: Optional[date] = None,
-    strategy_version: str = "v3.1",
+    strategy_version: str = "v3.2",
     runtime_errors: Optional[int] = None
 ) -> Tuple[str, Dict[str, Any]]:
     """
@@ -144,7 +144,7 @@ def run_daily_v3_summary_job(
     if owns_db:
         db = SessionLocal()
     try:
-        active_ver = strategy_version or get_system_setting_str("strategy_version", "v3.1", db=db)
+        active_ver = strategy_version or get_system_setting_str("strategy_version", "v3.2", db=db)
         msg, metrics = build_daily_v3_summary(db, target_date_ist=target_date_ist, strategy_version=active_ver)
 
         chat_ids = [s.chat_id for s in db.query(UserSubscription).filter(UserSubscription.is_active == True).all()]

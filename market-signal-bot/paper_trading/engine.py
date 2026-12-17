@@ -1,8 +1,9 @@
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
-from typing import Any, Optional, List, Dict, Callable
+from typing import Any, Optional, List, Dict, Callable, Tuple
 from sqlalchemy.orm import Session
 
 from db.models import PaperTrade, SystemSettings, UserSubscription, OptionMomentumHistory, DataQuality
@@ -185,40 +186,61 @@ class PaperTradingManager:
         for trade in active_trades:
             try:
                 now_utc = get_current_utc_time()
-                self.check_live_data_gap(db=db, trade=trade, provider=provider, now_utc=now_utc, notify_fn=dispatch_alert)
-
-                # 1. Fetch Spot history for ATR calculation (uses 15s candle cache)
-                spot_df = provider.get_history(trade.symbol, interval="15m", period="5d")
-                if spot_df.empty:
-                    continue
-                spot_price = float(spot_df.iloc[-1]["Close"])
-                atr_series = calculate_wilder_atr(spot_df, period=14)
-                atr = float(atr_series.iloc[-1]) if not atr_series.empty else spot_price * 0.005
-
-                # 2. Fetch live option chain & contract price (shared per-tick symbol cache)
                 sym_clean = "NIFTY" if "NIFTY" in trade.symbol.upper() else ("BANKNIFTY" if "BANK" in trade.symbol.upper() else trade.symbol)
-                chain = _get_chain_cached(sym_clean)
-                option_ltp = 0.0
-                option_delta = 0.55 if "CALL" in trade.direction else -0.55
-                option_spread = 0.005
-                exit_bid = 0.0
-                
-                # Robust strike number extraction
                 digits = [int(p) for p in trade.option_contract.replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
                 strike_num = digits[0] if digits else 24000
-                for contract in chain.get("chain", []):
-                    if contract["strike"] == strike_num:
-                        option_type = "CE" if "CALL" in trade.direction else "PE"
-                        option_ltp = contract["ce_ltp"] if option_type == "CE" else contract["pe_ltp"]
-                        option_delta = contract["ce_delta"] if option_type == "CE" else contract["pe_delta"]
-                        exit_bid = contract.get("ce_bid" if option_type == "CE" else "pe_bid", 0.0) or 0.0
-                        break
+                opt_type = "CE" if "CALL" in trade.direction else "PE"
 
-                if option_ltp <= 0.0:
-                    from signals.greeks import calculate_black_scholes_price
-                    opt_type = "CE" if "CALL" in trade.direction else "PE"
-                    option_ltp = calculate_black_scholes_price(spot_price, strike_num, 3.0/365.0, 0.07, 0.15, opt_type)
-                    exit_bid = option_ltp - 0.5
+                is_stale, _, _ = self.assess_live_feed_staleness(db=db, trade=trade, provider=provider, now_utc=now_utc)
+                option_ltp = 0.0
+                option_delta = 0.55 if "CALL" in trade.direction else -0.55
+                exit_bid = 0.0
+                spot_price = 0.0
+                atr = 0.0
+
+                if is_stale:
+                    rest_quote = self._poll_option_ltp_rest(
+                        trade=trade,
+                        provider=provider,
+                        sym_clean=sym_clean,
+                        strike_num=strike_num,
+                        opt_type=opt_type,
+                    )
+                    if not rest_quote or float(rest_quote.get("ltp") or 0.0) <= 0.0:
+                        self.check_live_data_gap(db=db, trade=trade, provider=provider, now_utc=now_utc, notify_fn=dispatch_alert)
+                        continue
+                    option_ltp = float(rest_quote["ltp"])
+                    exit_bid = float(rest_quote.get("bid") or 0.0)
+                    spot_df = provider.get_history(trade.symbol, interval="15m", period="5d")
+                    if spot_df is not None and not spot_df.empty:
+                        spot_price = float(spot_df.iloc[-1]["Close"])
+                        atr_series = calculate_wilder_atr(spot_df, period=14)
+                        atr = float(atr_series.iloc[-1]) if not atr_series.empty else spot_price * 0.005
+                    else:
+                        spot_price = float(rest_quote.get("spot_price") or strike_num)
+                        atr = spot_price * 0.005
+                else:
+                    # 1. Fetch Spot history for ATR calculation (uses 15s candle cache)
+                    spot_df = provider.get_history(trade.symbol, interval="15m", period="5d")
+                    if spot_df.empty:
+                        continue
+                    spot_price = float(spot_df.iloc[-1]["Close"])
+                    atr_series = calculate_wilder_atr(spot_df, period=14)
+                    atr = float(atr_series.iloc[-1]) if not atr_series.empty else spot_price * 0.005
+
+                    # 2. Fetch live option chain & contract price (shared per-tick symbol cache)
+                    chain = _get_chain_cached(sym_clean)
+                    for contract in chain.get("chain", []):
+                        if contract["strike"] == strike_num:
+                            option_ltp = contract["ce_ltp"] if opt_type == "CE" else contract["pe_ltp"]
+                            option_delta = contract["ce_delta"] if opt_type == "CE" else contract["pe_delta"]
+                            exit_bid = contract.get("ce_bid" if opt_type == "CE" else "pe_bid", 0.0) or 0.0
+                            break
+
+                    if option_ltp <= 0.0:
+                        from signals.greeks import calculate_black_scholes_price
+                        option_ltp = calculate_black_scholes_price(spot_price, strike_num, 3.0/365.0, 0.07, 0.15, opt_type)
+                        exit_bid = option_ltp - 0.5
 
                 now_utc = get_current_utc_time()
                 if trade.option_contract not in self.sanity_checker._last_valid and (trade.current_price or trade.entry_price):
@@ -311,22 +333,16 @@ class PaperTradingManager:
                 logger.error(f"Error updating paper trade {trade.id}: {e}")
                 RUNTIME_TELEMETRY.record_error("PaperTradingMonitor", f"Trade {trade.id}: {e}")
 
-    def check_live_data_gap(
+    def assess_live_feed_staleness(
         self,
         db: Session,
         trade: PaperTrade,
         provider: Any = None,
         now_utc: Optional[datetime] = None,
-        notify_fn: Optional[Callable[[str], None]] = None
-    ) -> bool:
-        """
-        Detects when live market data is stale for more than `data_gap_stale_seconds` (default 30s)
-        or WebSocket is disconnected while a live PaperTrade is ACTIVE.
-        Logs a DATA_GAP event on the trade and sends ONE Telegram warning per trade.
-        Returns True if a new DATA_GAP event was logged.
-        """
+    ) -> Tuple[bool, float, str]:
+        """Checks whether live WebSocket / market feed is stale (>30s) or disconnected for an active live trade."""
         if trade.status != "ACTIVE" or (trade.data_source or "live").lower() != "live":
-            return False
+            return False, 0.0, ""
 
         now_u = now_utc or get_current_utc_time()
         if now_u.tzinfo is None:
@@ -372,8 +388,94 @@ class PaperTradingManager:
                 stale_secs = float(dq.age_seconds or stale_limit + 1.0)
                 gap_reason = f"DataQuality status={dq.data_status} (age={stale_secs:.1f}s)"
 
+        return is_stale, stale_secs, gap_reason
+
+    def _poll_option_ltp_rest(
+        self,
+        trade: PaperTrade,
+        provider: Any,
+        sym_clean: str,
+        strike_num: int,
+        opt_type: str,
+        timeout_seconds: float = 5.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Polls live option LTP via REST with timeout handling when WS ticks are stale.
+        Never returns simulated/Black-Scholes synthetic prices.
+        """
+        if provider is not None and hasattr(provider, "get_option_ltp_rest"):
+            try:
+                res = provider.get_option_ltp_rest(
+                    trade.option_contract,
+                    symbol=sym_clean,
+                    timeout_seconds=timeout_seconds,
+                )
+                if isinstance(res, dict) and float(res.get("ltp") or 0.0) > 0.0:
+                    return res
+            except Exception as ex:
+                logger.warning(f"Provider REST LTP poll failed for {trade.option_contract}: {ex}")
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(self.chain_provider.fetch_option_chain, sym_clean)
+        try:
+            raw_chain = future.result(timeout=max(0.1, float(timeout_seconds)))
+            src = str((raw_chain or {}).get("data_source", "live")).lower()
+            if not raw_chain or src in ("simulated", "synthetic", "fallback", "offline", "unavailable"):
+                return None
+            records = raw_chain.get("records") or {}
+            spot_val = float(records.get("underlyingValue") or 0.0) or None
+            for row in records.get("data") or []:
+                if int(row.get("strikePrice") or 0) == int(strike_num):
+                    opt = row.get(opt_type) or {}
+                    ltp_val = float(opt.get("lastPrice") or 0.0)
+                    if ltp_val > 0.0:
+                        return {
+                            "ltp": ltp_val,
+                            "bid": float(opt.get("bidprice") or 0.0),
+                            "spot_price": spot_val,
+                            "source": "rest_chain",
+                        }
+        except FuturesTimeoutError:
+            logger.warning(f"REST option chain fallback timed out after {timeout_seconds}s for {trade.option_contract}")
+        except Exception as ex:
+            logger.warning(f"REST option chain fallback error for {trade.option_contract}: {ex}")
+        finally:
+            executor.shutdown(wait=False)
+        return None
+
+    def check_live_data_gap(
+        self,
+        db: Session,
+        trade: PaperTrade,
+        provider: Any = None,
+        now_utc: Optional[datetime] = None,
+        notify_fn: Optional[Callable[[str], None]] = None,
+        rest_ltp_fn: Optional[Callable[[], Optional[Any]]] = None,
+    ) -> bool:
+        """
+        Detects when live market data is stale for more than `data_gap_stale_seconds` (default 30s)
+        or WebSocket is disconnected while a live PaperTrade is ACTIVE.
+        If `rest_ltp_fn` succeeds with a live LTP > 0, no DATA_GAP is logged.
+        Logs a DATA_GAP event on the trade and sends ONE Telegram warning per trade only when REST fails.
+        """
+        now_u = now_utc or get_current_utc_time()
+        if now_u.tzinfo is None:
+            now_u = now_u.replace(tzinfo=timezone.utc)
+
+        is_stale, stale_secs, gap_reason = self.assess_live_feed_staleness(
+            db=db, trade=trade, provider=provider, now_utc=now_u
+        )
         if not is_stale:
             return False
+
+        if rest_ltp_fn is not None:
+            try:
+                rest_res = rest_ltp_fn()
+                rest_ltp = float(rest_res.get("ltp") if isinstance(rest_res, dict) else (rest_res or 0.0))
+                if rest_ltp > 0.0:
+                    return False
+            except Exception as ex:
+                gap_reason = f"{gap_reason}; REST fallback failed ({ex})"
 
         if getattr(trade, "data_gap_warned", False):
             return False

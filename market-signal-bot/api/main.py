@@ -20,9 +20,11 @@ from signals.providers.realtime_provider import RealTimeMarketDataProvider
 
 from db.database import get_db, SessionLocal, validate_paper_mode
 validate_paper_mode()
-from db.models import SignalHistory, UserSubscription, StrategyState, init_db, OptionMomentumHistory, PaperTrade, SystemSettings, DataQuality
+from db.models import SignalHistory, UserSubscription, StrategyState, init_db, OptionMomentumHistory, PaperTrade, SystemSettings, DataQuality, SettingChange
+from config.system_settings import clear_system_settings_cache, update_system_setting
 from db.instruments import INSTRUMENTS_REGISTRY, get_grouped_instruments, get_instrument_metadata, get_lot_size
 from signals.option_chain_provider import NSEOptionChainProvider
+from signals.shadow_tracker import summarize_shadow_blocked_contracts
 from worker.main import run_market_scan, TELEGRAM_BOT_TOKEN, PERSONAL_USE_ONLY
 
 app = FastAPI(title="MarketSignalBot API", version="1.0.0")
@@ -857,17 +859,34 @@ def get_settings(db: Session = Depends(get_db)):
 
 @app.post("/admin/settings")
 def update_setting(payload: SettingUpdate, db: Session = Depends(get_db)):
-    """Updates or inserts a system setting configuration."""
-    setting = db.query(SystemSettings).filter(SystemSettings.key == payload.key).first()
-    if not setting:
-        setting = SystemSettings(key=payload.key, value=payload.value)
-        db.add(setting)
-    else:
-        setting.value = payload.value
-    db.commit()
-    from config.system_settings import clear_system_settings_cache
-    clear_system_settings_cache()
-    return {"status": "success", "key": payload.key, "value": payload.value}
+    """Updates or inserts a system setting, logs SettingChange, and bumps strategy_version for strategy changes."""
+    res = update_system_setting(db=db, key=payload.key, new_value=payload.value, source="api")
+    return {
+        "status": "success",
+        "key": payload.key,
+        "value": payload.value,
+        "changed": res["changed"],
+        "strategy_version_bumped": res["strategy_version_bumped"],
+        "strategy_version": res["strategy_version"],
+    }
+
+
+@app.get("/admin/setting-changes")
+def get_setting_changes(db: Session = Depends(get_db), limit: int = Query(100, ge=1, le=1000)):
+    """Returns audit history of SystemSettings changes and strategy_version bumps."""
+    rows = db.query(SettingChange).order_by(desc(SettingChange.timestamp), desc(SettingChange.id)).limit(limit).all()
+    return [
+        {
+            "id": r.id,
+            "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+            "key": r.key,
+            "old_value": r.old_value,
+            "new_value": r.new_value,
+            "source": r.source,
+            "commit_hash": r.commit_hash,
+        }
+        for r in rows
+    ]
 
 @app.get("/backtest/run")
 def run_backtest_api(symbol: str = "NIFTY", days: int = 30):
@@ -1110,20 +1129,32 @@ def _compute_plan_comparison(
         }
     return comparison
 
-@app.get("/analytics/performance")
-def get_analytics_performance(
-    db: Session = Depends(get_db),
+def _distinct_analytics_versions(db: Session, include_simulated: bool = False) -> List[str]:
+    """Returns distinct strategy_version labels present across non-excluded trades/alerts."""
+    versions = {
+        getattr(t, "strategy_version", None)
+        for t in db.query(PaperTrade).all()
+        if getattr(t, "strategy_version", None) and not _is_trade_excluded(t, include_simulated=include_simulated)
+    }
+    versions |= {
+        getattr(a, "strategy_version", None)
+        for a in db.query(OptionMomentumHistory).all()
+        if getattr(a, "strategy_version", None)
+        and (a.data_source or "").lower() != "test"
+        and (include_simulated or (a.data_source or "").lower() not in ("simulated", "synthetic", "fallback", "offline"))
+    }
+    return sorted(versions)
+
+
+def _build_performance_payload(
+    db: Session,
+    trades: List[PaperTrade],
     include_simulated: bool = False,
-    strategy_version: Optional[str] = None
-):
-    """Calculates Gross vs Net metrics from Trade Journal logs (live-only by default; toggle include_simulated=true)."""
-    trades = [
-        t for t in db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
-        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
-    ]
+    strategy_version: Optional[str] = None,
+) -> Dict[str, Any]:
     total_signals = db.query(SignalHistory).count()
     plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version)
-    
+
     if not trades:
         total_no_trades = db.query(SignalHistory).filter(SignalHistory.signal == "HOLD").count()
         total_rejected = db.query(SignalHistory).filter(SignalHistory.reject_reason != None).count()
@@ -1158,8 +1189,6 @@ def get_analytics_performance(
         }
 
     total_trades = len(trades)
-    
-    # Sample Size Evaluation Rule
     if total_trades < 30:
         sample_status = "VERY LOW SAMPLE"
     elif total_trades < 100:
@@ -1175,12 +1204,9 @@ def get_analytics_performance(
     net_pnl = sum(t.net_pnl for t in trades)
     total_costs = sum(t.total_transaction_cost for t in trades)
 
-    # Wins vs Losses (Gross)
     wins_gross = [t for t in trades if t.gross_pnl > 0]
-    losses_gross = [t for t in trades if t.gross_pnl <= 0]
     win_rate_gross = (len(wins_gross) / total_trades) * 100.0
 
-    # Wins vs Losses (Net)
     wins_net = [t for t in trades if t.net_pnl > 0]
     losses_net = [t for t in trades if t.net_pnl <= 0]
     win_rate_net = (len(wins_net) / total_trades) * 100.0
@@ -1188,15 +1214,11 @@ def get_analytics_performance(
     avg_net_profit = np.mean([t.net_pnl for t in wins_net]) if wins_net else 0.0
     avg_net_loss = np.mean([t.net_pnl for t in losses_net]) if losses_net else 0.0
 
-    # Profit Factor (Net)
     sum_win_net = sum(t.net_pnl for t in wins_net)
     sum_loss_net = abs(sum(t.net_pnl for t in losses_net))
     net_profit_factor = sum_win_net / sum_loss_net if sum_loss_net > 0 else 999.0
-
-    # Expectancy (Net)
     net_expectancy = (win_rate_net / 100.0 * avg_net_profit) + ((1.0 - win_rate_net / 100.0) * avg_net_loss)
 
-    # Maximum Drawdown (Net)
     def _as_utc(dt):
         if dt is None:
             return datetime.now(timezone.utc)
@@ -1208,7 +1230,6 @@ def get_analytics_performance(
     drawdown = peak - cumulative_net
     max_drawdown = float(np.max(drawdown)) if len(drawdown) > 0 else 0.0
 
-    # Sharpe and Sortino ratios
     returns = np.array([t.net_pnl for t in sorted_trades])
     std_ret = np.std(returns)
     sharpe = (np.mean(returns) / std_ret) * np.sqrt(252) if std_ret > 0 else 0.0
@@ -1217,29 +1238,24 @@ def get_analytics_performance(
     std_down = np.std(downside)
     sortino = (np.mean(returns) / std_down) * np.sqrt(252) if (len(downside) > 0 and std_down > 0) else 0.0
 
-    # Hit Rates
     t1_hits = sum(1 for t in trades if t.partial_exit_1)
     t2_hits = sum(1 for t in trades if t.partial_exit_2)
     t3_hits = sum(1 for t in trades if not t.partial_exit_2 and t.net_pnl > 0)
     sl_hits = sum(1 for t in trades if t.net_pnl <= 0)
 
-    # Avg holding time
     holding_times = []
     for t in trades:
         if t.exit_time and t.entry_time:
             holding_times.append((_as_utc(t.exit_time) - _as_utc(t.entry_time)).total_seconds() / 60.0)
     avg_hold = np.mean(holding_times) if holding_times else 0.0
 
-    # Segmentations
     segment_markets = {}
     for sym_label, patterns in [("NIFTY", ["NIFTY"]), ("BANK_NIFTY", ["BANKNIFTY", "BANK_NIFTY"]), ("SENSEX", ["SENSEX"])]:
         sym_trades = [t for t in trades if any(p in t.option_contract.upper().replace("_", "") for p in patterns) or any(p in t.symbol.upper().replace("_", "") for p in patterns)]
         if sym_trades:
             win_c = sum(1 for t in sym_trades if t.net_pnl > 0)
-            loss_c = sum(1 for t in sym_trades if t.net_pnl <= 0)
             sum_win = sum(t.net_pnl for t in sym_trades if t.net_pnl > 0)
             sum_loss = abs(sum(t.net_pnl for t in sym_trades if t.net_pnl <= 0))
-            
             segment_markets[sym_label] = {
                 "count": len(sym_trades),
                 "win_rate_net": round(win_c / len(sym_trades) * 100.0, 1),
@@ -1291,18 +1307,35 @@ def get_analytics_performance(
     }
 
 
-
-@app.get("/analytics/breakdown")
-def get_analytics_breakdown(
+@app.get("/analytics/performance")
+def get_analytics_performance(
     db: Session = Depends(get_db),
     include_simulated: bool = False,
     strategy_version: Optional[str] = None
 ):
-    """Provides strategy setup, signal score quality and time-of-day analytics breakdowns (live-only by default)."""
+    """Calculates Gross vs Net metrics from Trade Journal logs, separating strategy versions (e.g., v3.1 vs v3.2)."""
+    all_closed = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
     trades = [
-        t for t in db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
+        t for t in all_closed
         if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
     ]
+    payload = _build_performance_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version)
+    if strategy_version is None:
+        by_ver: Dict[str, Any] = {}
+        for ver in _distinct_analytics_versions(db, include_simulated=include_simulated):
+            ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver)]
+            by_ver[ver] = _build_performance_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver)
+        payload["by_strategy_version"] = by_ver
+    return payload
+
+
+
+def _build_breakdown_payload(
+    db: Session,
+    trades: List[PaperTrade],
+    include_simulated: bool = False,
+    strategy_version: Optional[str] = None,
+) -> Dict[str, Any]:
     plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version)
     if not trades:
         return {"setups": {}, "setup_types": {}, "setup_sources": {}, "plan_comparison": plan_comparison, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
@@ -1426,6 +1459,28 @@ def get_analytics_breakdown(
         "time_of_day": time_breakdown
     }
 
+
+@app.get("/analytics/breakdown")
+def get_analytics_breakdown(
+    db: Session = Depends(get_db),
+    include_simulated: bool = False,
+    strategy_version: Optional[str] = None
+):
+    """Provides strategy setup, signal score quality and time-of-day breakdowns, separating strategy versions."""
+    all_closed = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
+    trades = [
+        t for t in all_closed
+        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
+    ]
+    payload = _build_breakdown_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version)
+    if strategy_version is None:
+        by_ver: Dict[str, Any] = {}
+        for ver in _distinct_analytics_versions(db, include_simulated=include_simulated):
+            ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver)]
+            by_ver[ver] = _build_breakdown_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver)
+        payload["by_strategy_version"] = by_ver
+    return payload
+
 @app.get("/analytics/report")
 def get_analytics_report(
     db: Session = Depends(get_db),
@@ -1465,7 +1520,32 @@ def get_analytics_report(
         for k, v in breakdown.get("setup_sources", {}).items():
             rep += f"- **{k}**: {v['count']} trades | Win Rate: {v['win_rate']}% | Avg R: {v['avg_r']}R | Net: ₹{v['net_pnl']:.2f}\n"
 
+    if perf.get("by_strategy_version"):
+        rep += "\n## By Strategy Version\n"
+        for ver, vperf in perf["by_strategy_version"].items():
+            rep += (
+                f"- **{ver}**: {vperf['total_trades']} closed trades ({vperf['sample_status']}) | "
+                f"Win Rate: {vperf['win_rate_net']}% | Net P&L: ₹{vperf['net_pnl']:.2f}\n"
+            )
+
     return {"status": "success", "report": rep}
+
+
+@app.get("/analytics/shadow-blocked")
+def get_analytics_shadow_blocked(
+    db: Session = Depends(get_db),
+    limit: int = Query(100, ge=1, le=1000),
+    gate_category: Optional[str] = None,
+    strategy_version: Optional[str] = None,
+):
+    """Read-only summary and recent records for blocked option contracts tracked at +15m/+30m/+60m."""
+    return summarize_shadow_blocked_contracts(
+        db=db,
+        limit=limit,
+        gate_category=gate_category,
+        strategy_version=strategy_version,
+    )
+
 
 if __name__ == "__main__":
     import uvicorn

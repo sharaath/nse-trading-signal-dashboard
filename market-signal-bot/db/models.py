@@ -58,7 +58,7 @@ class SignalHistory(Base):
     total_transaction_cost = Column(Float, default=0.0)
     gross_pnl = Column(Float, default=0.0)
     net_pnl = Column(Float, default=0.0)
-    strategy_version = Column(String, default="v3.1")
+    strategy_version = Column(String, default="v3.2")
     
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -102,7 +102,7 @@ class OptionMomentumHistory(Base):
     telegram_chat_id = Column(String, nullable=True)
     telegram_message_id = Column(Integer, nullable=True)
     telegram_message_text = Column(String, nullable=True)
-    strategy_version = Column(String, default="v3.1")
+    strategy_version = Column(String, default="v3.2")
     dte = Column(Integer, nullable=True)
     spread_pct = Column(Float, nullable=True)
     open_interest = Column(Integer, nullable=True)
@@ -205,7 +205,7 @@ class PaperTrade(Base):
     data_gap_warned = Column(Boolean, default=False)
     trade_events = Column(String, nullable=True)
     setup_source = Column(String, nullable=True)  # ONE_MIN_SPIKE | DAY_CHANGE_SCAN
-    strategy_version = Column(String, default="v3.1")
+    strategy_version = Column(String, default="v3.2")
     audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, PHANTOM_LIMIT_FILL, SIMULATED_DATA, OFF_HOURS_TEST, BAD_TICK_EXIT
 
     entry_time = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -277,6 +277,52 @@ class SmartAPIQuota(Base):
     key = Column(String, unique=True, index=True, default="angelone_global")
     recent_timestamps = Column(String, default="[]")
     updated_at_epoch = Column(Float, default=0.0)
+
+
+class ShadowBlockedContract(Base):
+    """
+    Read-only shadow tracking log for contracts blocked by a strategy gate.
+    Stores contract, gate reason, block timestamp/price, and forward prices at +15m, +30m, +60m.
+    Logging only — never creates trades or dispatches alerts.
+    """
+    __tablename__ = "shadow_blocked_contracts"
+    __table_args__ = (
+        Index("ix_shadow_blocked_contract_time", "contract", "blocked_at"),
+        Index("ix_shadow_blocked_symbol_time", "symbol", "blocked_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    contract = Column(String, index=True, nullable=False)
+    symbol = Column(String, index=True, nullable=False)
+    option_type = Column(String, nullable=True)  # CE | PE
+    strike = Column(Integer, nullable=True)
+    symboltoken = Column(String, nullable=True)
+    gate_reason = Column(String, nullable=False)
+    gate_category = Column(String, index=True, nullable=False)
+    blocked_at = Column(DateTime(timezone=True), index=True, default=lambda: datetime.now(timezone.utc))
+    price = Column(Float, nullable=False, default=0.0)
+    spot_price = Column(Float, nullable=False, default=0.0)
+    price_15m = Column(Float, nullable=True)
+    price_15m_at = Column(DateTime(timezone=True), nullable=True)
+    price_30m = Column(Float, nullable=True)
+    price_30m_at = Column(DateTime(timezone=True), nullable=True)
+    price_60m = Column(Float, nullable=True)
+    price_60m_at = Column(DateTime(timezone=True), nullable=True)
+    strategy_version = Column(String, default="v3.2")
+    source_path = Column(String, nullable=True)
+
+
+class SettingChange(Base):
+    """Audit log of all SystemSettings changes and strategy_version bumps."""
+    __tablename__ = "setting_changes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime(timezone=True), index=True, default=lambda: datetime.now(timezone.utc))
+    key = Column(String, index=True, nullable=False)
+    old_value = Column(String, nullable=True)
+    new_value = Column(String, nullable=False)
+    source = Column(String, nullable=True)
+    commit_hash = Column(String, nullable=True)
 
 # Create tables and auto-migrate missing columns in startup
 def init_db():

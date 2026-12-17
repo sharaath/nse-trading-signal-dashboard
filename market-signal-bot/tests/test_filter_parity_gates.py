@@ -495,13 +495,13 @@ def test_setup_source_tracking_alerts_trades_analytics_and_daily_summary(test_db
         symbol="NIFTY", strike=25800, option_type="CE", contract="NIFTY 25800 CE",
         old_premium=150.0, new_premium=180.0, pct_change=20.0, oi_change=3000, volume=16000,
         spot_price=25800.0, data_source="live", setup_type="MOMENTUM_BREAKOUT_SURGE",
-        setup_source="ONE_MIN_SPIKE", strategy_version="v3.1", timestamp=now_utc,
+        setup_source="ONE_MIN_SPIKE", strategy_version="v3.2", timestamp=now_utc,
     )
     h_day = OptionMomentumHistory(
         symbol="NIFTY", strike=25850, option_type="CE", contract="NIFTY 25850 CE",
         old_premium=140.0, new_premium=170.0, pct_change=0.0, day_pct_change=21.4, oi_change=2000, volume=12000,
         spot_price=25800.0, data_source="live", setup_type="MOMENTUM_BREAKOUT_SURGE",
-        setup_source="DAY_CHANGE_SCAN", strategy_version="v3.1", timestamp=now_utc,
+        setup_source="DAY_CHANGE_SCAN", strategy_version="v3.2", timestamp=now_utc,
     )
     test_db.add_all([legacy_hist, h_spike, h_day])
     test_db.commit()
@@ -524,14 +524,14 @@ def test_setup_source_tracking_alerts_trades_analytics_and_daily_summary(test_db
     pa_d.exit_time = now_utc + timedelta(minutes=6)
     test_db.commit()
 
-    bd = get_analytics_breakdown(test_db, strategy_version="v3.1")
+    bd = get_analytics_breakdown(test_db, strategy_version="v3.2")
     assert bd["setup_sources"]["ONE_MIN_SPIKE"]["count"] == 1
     assert bd["setup_sources"]["ONE_MIN_SPIKE"]["net_pnl"] == 1200.0
     assert bd["setup_sources"]["DAY_CHANGE_SCAN"]["count"] == 1
     assert bd["setup_sources"]["DAY_CHANGE_SCAN"]["net_pnl"] == -450.0
 
     summary_msg, summary_metrics = build_daily_v3_summary(
-        test_db, target_date_ist=in_hours_ist.date(), strategy_version="v3.1", runtime_errors=0
+        test_db, target_date_ist=in_hours_ist.date(), strategy_version="v3.2", runtime_errors=0
     )
     assert summary_metrics["setup_sources"]["ONE_MIN_SPIKE"]["alerts_sent"] == 1
     assert summary_metrics["setup_sources"]["ONE_MIN_SPIKE"]["net_pnl"] == 1200.0

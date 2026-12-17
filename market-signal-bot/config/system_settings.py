@@ -1,7 +1,9 @@
+import re
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from db.database import SessionLocal
-from db.models import SystemSettings
+from db.models import SettingChange, SystemSettings
 
 DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     # Phase 1: Lot allocation & alert settings
@@ -22,7 +24,7 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "min_option_alert_rr": "2.0",
 
     # Phase 3: Better Signals, Sanity Checks & Strategy Version
-    "strategy_version": "v3.1",
+    "strategy_version": "v3.2",
     "score_gate_enabled": "false",
     "max_premium": "600.0",
     "tick_min_valid_price": "0.05",
@@ -161,3 +163,111 @@ def seed_default_settings(db):
     except Exception as e:
         db.rollback()
         print(f"Warning seeding system settings: {e}")
+
+
+NON_STRATEGY_SETTING_KEYS = frozenset({
+    "worker_heartbeat",
+    "strategy_version",
+    "angel_max_req_per_sec",
+    "angel_candle_cache_seconds",
+    "data_gap_stale_seconds",
+    "daily_summary_time_ist",
+    "telegram_chat_id",
+    "max_acceptable_age_spot",
+    "max_acceptable_age_option_chain",
+})
+
+
+def bump_strategy_version_str(current: Optional[str]) -> str:
+    """Increments semantic/minor strategy version string (e.g. 'v3.2' -> 'v3.3', 'v3' -> 'v3.1')."""
+    raw = str(current or "v3.2").strip()
+    m = re.match(r"^(v?\d+)\.(\d+)$", raw, re.I)
+    if m:
+        return f"{m.group(1)}.{int(m.group(2)) + 1}"
+    m_major = re.match(r"^(v?\d+)$", raw, re.I)
+    if m_major:
+        return f"{m_major.group(1)}.1"
+    return f"{raw}.1"
+
+
+def update_system_setting(
+    db,
+    key: str,
+    new_value: Any,
+    source: str = "api",
+    timestamp: Optional[datetime] = None,
+    commit_hash: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Updates or inserts a SystemSettings row, writes a SettingChange audit row whenever
+    a value actually changes, and automatically bumps `strategy_version` when any
+    strategy setting changes.
+    """
+    new_val_str = str(new_value)
+    now_u = timestamp or datetime.now(timezone.utc)
+    if now_u.tzinfo is None:
+        now_u = now_u.replace(tzinfo=timezone.utc)
+
+    row = db.query(SystemSettings).filter(SystemSettings.key == key).first()
+    old_val_str = row.value if row is not None else None
+
+    if row is not None and old_val_str == new_val_str:
+        return {
+            "changed": False,
+            "key": key,
+            "old_value": old_val_str,
+            "new_value": new_val_str,
+            "strategy_version_bumped": False,
+            "strategy_version": get_system_setting_str("strategy_version", DEFAULT_SYSTEM_SETTINGS["strategy_version"], db=db),
+        }
+
+    if row is None:
+        row = SystemSettings(key=key, value=new_val_str)
+        db.add(row)
+    else:
+        row.value = new_val_str
+
+    bumped = False
+    new_version = None
+    if key != "worker_heartbeat":
+        db.add(SettingChange(
+            timestamp=now_u,
+            key=key,
+            old_value=old_val_str,
+            new_value=new_val_str,
+            source=source,
+            commit_hash=commit_hash,
+        ))
+
+    is_strategy_change = (key not in NON_STRATEGY_SETTING_KEYS) and (old_val_str is not None)
+    if is_strategy_change:
+        ver_row = db.query(SystemSettings).filter(SystemSettings.key == "strategy_version").first()
+        curr_ver = ver_row.value if ver_row else DEFAULT_SYSTEM_SETTINGS["strategy_version"]
+        new_version = bump_strategy_version_str(curr_ver)
+        if ver_row is None:
+            db.add(SystemSettings(key="strategy_version", value=new_version))
+        else:
+            ver_row.value = new_version
+        db.add(SettingChange(
+            timestamp=now_u,
+            key="strategy_version",
+            old_value=curr_ver,
+            new_value=new_version,
+            source="auto_bump",
+            commit_hash=commit_hash,
+        ))
+        bumped = True
+
+    db.commit()
+    clear_system_settings_cache()
+    if new_version is None:
+        new_version = get_system_setting_str("strategy_version", DEFAULT_SYSTEM_SETTINGS["strategy_version"], db=db)
+
+    return {
+        "changed": True,
+        "key": key,
+        "old_value": old_val_str,
+        "new_value": new_val_str,
+        "strategy_version_bumped": bumped,
+        "strategy_version": new_version,
+    }

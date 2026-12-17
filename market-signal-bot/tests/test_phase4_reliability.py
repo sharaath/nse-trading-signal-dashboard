@@ -187,7 +187,9 @@ def test_websocket_exponential_backoff_and_event_logging():
         with patch.object(provider, "refresh_session", return_value=True), \
              patch.object(provider, "_init_live_websocket", side_effect=lambda *a, **k: setattr(provider, "websocket_connected", True)):
             provider._schedule_reconnect()
-            time.sleep(0.08)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and "RECONNECTED" not in [e["event"] for e in provider.ws_event_log]:
+                time.sleep(0.02)
 
         events = [e["event"] for e in provider.ws_event_log]
         assert "RECONNECT_ATTEMPT" in events

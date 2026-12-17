@@ -19,6 +19,7 @@ from signals.market_hours import (
 from signals.option_chain_provider import calculate_dte
 from signals.option_trades import calculate_option_candle_sl
 from signals.price_sanity import TickSanityChecker
+from signals.shadow_tracker import record_shadow_blocked_contract
 
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -114,8 +115,15 @@ def log_blocked_contract_scan(
     trade_quality: float = 0.0,
     data_age: float = 0.0,
     data_latency: float = 0.0,
+    price: Optional[float] = None,
+    symboltoken: Optional[str] = None,
+    source_path: Optional[str] = None,
+    blocked_at: Optional[datetime] = None,
 ) -> Optional[ScanLog]:
-    """Persists a ScanLog row whenever a candidate contract or trade signal is blocked by a gate."""
+    """
+    Persists a ScanLog row whenever a candidate contract or trade signal is blocked by a gate,
+    and records a read-only shadow tracking entry when `price` is supplied.
+    """
     if db is None:
         return None
     sym_upper = str(symbol or "").upper().replace("^", "")
@@ -129,7 +137,7 @@ def log_blocked_contract_scan(
         market = sym_upper or "UNKNOWN"
 
     entry = ScanLog(
-        timestamp=datetime.now(timezone.utc),
+        timestamp=blocked_at or datetime.now(timezone.utc),
         market=market,
         spot_price=float(spot_price or 0.0),
         data_age=float(data_age or 0.0),
@@ -153,6 +161,18 @@ def log_blocked_contract_scan(
             db.rollback()
         except Exception:
             pass
+    if price is not None and contract_str and contract_str != "N/A":
+        record_shadow_blocked_contract(
+            db=db,
+            contract_str=contract_str,
+            reason=reason,
+            price=float(price),
+            symbol=symbol,
+            spot_price=float(spot_price or 0.0),
+            symboltoken=symboltoken,
+            blocked_at=blocked_at,
+            source_path=source_path,
+        )
     return entry
 
 

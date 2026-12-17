@@ -23,6 +23,7 @@ from signals.option_gates import (
     log_blocked_contract_scan,
     passes_all_gates,
 )
+from signals.shadow_tracker import update_shadow_prices_from_chain
 from signals.option_momentum import OptionMomentumDetector
 from signals.option_trades import format_trade_plan_telegram_alert, append_status_banner_to_alert, TradePlan
 from signals.market_hours import (
@@ -394,7 +395,7 @@ def create_dual_paper_trades_for_alert(
     sym_code = "^NSEI" if history_entry.symbol == "NIFTY" else ("^NSEBANK" if history_entry.symbol == "BANKNIFTY" else history_entry.symbol)
     dir_code = "BUY_CALL" if history_entry.option_type == "CE" else "BUY_PUT"
     now_utc = get_current_utc_time()
-    strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
+    strategy_ver = getattr(history_entry, "strategy_version", None) or get_system_setting_str("strategy_version", "v3.2", db=db)
     setup_src = getattr(trade_plan, "setup_source", None) or getattr(history_entry, "setup_source", None)
     ext_pct = getattr(trade_plan, "extension_pct", None)
     ext_atr = getattr(trade_plan, "extension_atr", None)
@@ -553,13 +554,16 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
             return
 
         logger.info(f"Executing fast-option trade scan at {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')} [gate={gate_data_source}]...")
-        strategy_ver = get_system_setting_str("strategy_version", "v3.1", db=db)
+        strategy_ver = get_system_setting_str("strategy_version", "v3.2", db=db)
         for symbol in symbols_to_scan:
             chain = chain_provider.fetch_option_chain(symbol)
             raw_source = str(chain.get("data_source", "live")).lower()
             if raw_source in ("simulated", "synthetic", "fallback", "offline"):
                 logger.info(f"Skipping simulated/synthetic option chain for {symbol} (never create paper trades or alerts from simulated data).")
                 continue
+
+            # Read-only shadow tracking: update 15m/30m/60m prices for due blocked contracts using this live chain
+            update_shadow_prices_from_chain(db=db, symbol=symbol, chain=chain, now_utc=utc_now)
 
             spot_ticker = "^NSEI" if symbol == "NIFTY" else "^NSEBANK"
             try:
@@ -586,6 +590,10 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     spot_price=float(blk.get("spot_price", 0.0) or 0.0),
                     direction="BUY_CALL" if blk.get("option_type") == "CE" else "BUY_PUT",
                     reason=blk["reason"],
+                    price=float(blk.get("price", 0.0) or 0.0),
+                    symboltoken=blk.get("symboltoken"),
+                    source_path=blk.get("source_path") or "option_detector",
+                    blocked_at=utc_now,
                 )
 
             all_alerts = alerts + [s for s in structural_setups if not any(a["contract"] == s["contract"] for a in alerts)]
@@ -632,6 +640,10 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
                         reason=gate_block_reason,
                         strategy_score=float(alert.get("trade_score", 0.0) or 0.0),
+                        price=current_price,
+                        symboltoken=alert.get("symboltoken"),
+                        source_path="option_scanner",
+                        blocked_at=utc_now,
                     )
                     continue
 
@@ -649,6 +661,8 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         spot_price=float(alert.get("spot_price", 0.0) or 0.0),
                         direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
                         reason=reason_score, strategy_score=float(trade_score or 0.0),
+                        price=current_price, symboltoken=alert.get("symboltoken"),
+                        source_path="option_scanner", blocked_at=utc_now,
                     )
                     continue
                 if rr_val < min_rr:
@@ -658,6 +672,8 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         spot_price=float(alert.get("spot_price", 0.0) or 0.0),
                         direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
                         reason=reason_rr, strategy_score=float(trade_score or 0.0),
+                        price=current_price, symboltoken=alert.get("symboltoken"),
+                        source_path="option_scanner", blocked_at=utc_now,
                     )
                     continue
 
@@ -736,6 +752,8 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                             spot_price=float(alert.get("spot_price", 0.0) or 0.0),
                             direction="BUY_CALL" if alert["option_type"] == "CE" else "BUY_PUT",
                             reason=sl_reason, strategy_score=float(trade_score or 0.0),
+                            price=current_price, symboltoken=alert.get("symboltoken"),
+                            source_path="option_scanner", blocked_at=utc_now,
                         )
                         continue
 
