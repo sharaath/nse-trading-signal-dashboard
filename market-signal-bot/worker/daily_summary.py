@@ -22,7 +22,7 @@ def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> bool:
     flag = audit_flag or ""
-    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG")):
+    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND")):
         return False
     if (data_source or "").lower() in ("simulated", "synthetic", "test", "fallback", "offline"):
         return False
@@ -33,7 +33,9 @@ def build_daily_v3_summary(
     db: Session,
     target_date_ist: Optional[date] = None,
     strategy_version: str = "v3.2",
-    runtime_errors: Optional[int] = None
+    runtime_errors: Optional[int] = None,
+    outage_count: Optional[int] = None,
+    outage_seconds: Optional[float] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Computes the daily 15:45 IST summary strictly for `strategy_version` ('v3'):
@@ -72,6 +74,10 @@ def build_daily_v3_summary(
     net_pnl = round(sum(float(t.net_pnl or 0.0) for t in closed_trades), 2)
     data_gaps = sum(int(getattr(t, "data_gap_count", 0) or 0) for t in today_trades)
     errors = int(runtime_errors) if runtime_errors is not None else RUNTIME_TELEMETRY.get_error_count(date_str)
+    outage_stats = RUNTIME_TELEMETRY.get_outage_summary(date_str)
+    outages = int(outage_count) if outage_count is not None else int(outage_stats["outage_count"])
+    outage_secs = float(outage_seconds) if outage_seconds is not None else float(outage_stats["total_outage_seconds"])
+    outage_dur_str = RUNTIME_TELEMETRY.format_duration(outage_secs)
 
     # Per-setup_source breakdown (ONE_MIN_SPIKE vs DAY_CHANGE_SCAN; unattributed legacy/null ignored unless present)
     setup_sources: Dict[str, Dict[str, Any]] = {}
@@ -108,6 +114,9 @@ def build_daily_v3_summary(
         "losses": losses,
         "net_pnl": net_pnl,
         "data_gaps": data_gaps,
+        "outages": outages,
+        "outage_seconds": round(outage_secs, 1),
+        "outage_duration": outage_dur_str,
         "errors": errors,
         "setup_sources": setup_sources,
     }
@@ -121,6 +130,7 @@ def build_daily_v3_summary(
         f"• *Wins / Losses:* `{metrics['wins']}` / `{metrics['losses']}`",
         f"• *Net P&L:* *₹{metrics['net_pnl']:+,.2f}*",
         f"• *Data Gaps (>30s):* `{metrics['data_gaps']}`",
+        f"• *Feed Outages (>2m):* `{metrics['outages']}` ({metrics['outage_duration']})",
         f"• *Errors:* `{metrics['errors']}`",
     ]
     if setup_sources:

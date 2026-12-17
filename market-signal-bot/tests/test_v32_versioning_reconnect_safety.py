@@ -280,3 +280,241 @@ def test_open_trade_stale_tick_logs_data_gap_only_when_rest_also_fails(test_db):
     events = json.loads(trade.trade_events)
     assert len(events) == 1 and events[0]["event"] == "DATA_GAP"
     assert any("LIVE DATA GAP WARNING" in m for m in tg_alerts)
+
+
+
+def test_data_gap_blind_excluded_from_analytics(test_db):
+    now_utc = datetime(2026, 12, 17, 6, 30, tzinfo=timezone.utc)
+    test_db.add_all([
+        PaperTrade(
+            symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25550 CE",
+            qty=0, initial_qty=65, entry_price=208.24, current_price=219.42,
+            stop_loss=219.42, target_1=219.42, target_2=233.52, target_3=249.5,
+            status="CLOSED", outcome_status="T2_HIT", exit_reason="TRAILED_SL_EXIT",
+            data_source="live", strategy_version="v3.2", audit_flag="DATA_GAP_BLIND",
+            net_pnl=859.66, pnl=859.66, realized_r=1.41,
+            entry_time=now_utc, exit_time=now_utc + timedelta(minutes=21),
+        ),
+        PaperTrade(
+            symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25500 CE",
+            qty=0, initial_qty=65, entry_price=257.88, current_price=245.0,
+            stop_loss=246.18, target_1=270.0, target_2=285.0, target_3=305.0,
+            status="CLOSED", outcome_status="SL_HIT", exit_reason="SL_EXIT",
+            data_source="live", strategy_version="v3.2", audit_flag=None,
+            net_pnl=-1047.55, pnl=-1047.55, realized_r=-1.38,
+            entry_time=now_utc + timedelta(minutes=30), exit_time=now_utc + timedelta(minutes=39),
+        ),
+    ])
+    test_db.commit()
+
+    perf = get_analytics_performance(test_db, strategy_version="v3.2")
+    assert perf["total_trades"] == 1
+    assert perf["net_pnl"] == pytest.approx(-1047.55)
+
+    from worker.daily_summary import build_daily_v3_summary
+    from signals.market_hours import IST
+    _, summary_metrics = build_daily_v3_summary(
+        test_db, target_date_ist=now_utc.astimezone(IST).date(), strategy_version="v3.2", runtime_errors=0
+    )
+    assert summary_metrics["closed_trades"] == 1
+    assert summary_metrics["net_pnl"] == pytest.approx(-1047.55)
+
+
+@pytest.mark.parametrize(
+    "case_name,candle_high,candle_low,expected_exit_reason,expected_outcome,expected_flag",
+    [
+        ("sl_hit", 205.0, 178.0, "SL_EXIT_GAP_RECONCILED", "SL_HIT", "GAP_RECONCILED"),
+        ("target_hit", 252.0, 198.0, "TP_EXIT_GAP_RECONCILED", "T2_HIT", "GAP_RECONCILED"),
+    ],
+)
+def test_gap_reconciliation_closes_on_sl_or_target_with_suffix(
+    test_db, case_name, candle_high, candle_low, expected_exit_reason, expected_outcome, expected_flag
+):
+    from signals.market_hours import IST
+
+    t0 = datetime(2026, 12, 17, 6, 30, 0, tzinfo=timezone.utc)  # 12:00 IST
+    t_recover = t0 + timedelta(minutes=3)  # 12:03 IST (> 60s gap)
+
+    GLOBAL_MARKET_CACHE.update_tick("NSE:NIFTY50-INDEX", {
+        "ltp": 25550.0, "volume": 100000, "timestamp": t0 - timedelta(seconds=50),
+        "bid": 25549.5, "ask": 25550.5, "open_interest": 500000, "change_in_open_interest": 10000,
+    })
+
+    trade = PaperTrade(
+        symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25550 CE",
+        qty=65, initial_qty=65, entry_price=200.0, current_price=200.0,
+        stop_loss=180.0, target_1=225.0, target_2=250.0, target_3=290.0,
+        trailing_stop=180.0, risk_points=20.0, slippage_pct=0.5,
+        status="ACTIVE", data_source="live", strategy_version="v3.2",
+        entry_time=t0 - timedelta(minutes=2),
+    )
+    test_db.add(trade)
+    test_db.commit()
+    test_db.refresh(trade)
+
+    # Gap candles in IST covering 12:01-12:02 IST
+    gap_idx = pd.DatetimeIndex([
+        datetime(2026, 12, 17, 12, 1, tzinfo=IST),
+        datetime(2026, 12, 17, 12, 2, tzinfo=IST),
+    ])
+    gap_candles = pd.DataFrame(
+        {
+            "Open": [200.0, 201.0],
+            "High": [204.0, candle_high],
+            "Low": [195.0, candle_low],
+            "Close": [201.0, (candle_high + candle_low) / 2.0],
+            "Volume": [1000, 1500],
+        },
+        index=gap_idx,
+    )
+    spot_idx = pd.date_range(end="2026-12-17 12:03+05:30", periods=20, freq="15min")
+    spot_df = pd.DataFrame(
+        {"Open": [25550.0] * 20, "High": [25570.0] * 20, "Low": [25530.0] * 20, "Close": [25550.0] * 20, "Volume": [1000] * 20},
+        index=spot_idx,
+    )
+
+    state = {"down": True}
+
+    class FakeProv:
+        is_realtime = True
+
+        @property
+        def websocket_connected(self):
+            return not state["down"]
+
+        def get_history(self, *a, **k):
+            return spot_df
+
+        def get_option_ltp_rest(self, *a, **k):
+            return None if state["down"] else {"ltp": 210.0, "bid": 209.5}
+
+        def get_option_candles_for_contract(self, *a, **k):
+            return gap_candles
+
+    mgr = PaperTradingManager()
+    alerts = []
+    # Step 1: tick during outage (both WS and REST down)
+    with patch("paper_trading.engine.get_data_provider", return_value=FakeProv()), \
+         patch.object(mgr.chain_provider, "fetch_option_chain", return_value=None), \
+         patch("paper_trading.engine.get_current_utc_time", return_value=t0), \
+         patch("paper_trading.engine.send_telegram_alert", side_effect=lambda m, c: alerts.append(m) or 1):
+        mgr.update_active_trades(test_db)
+
+    test_db.refresh(trade)
+    assert trade.active_gap_started_at is not None
+    assert trade.status == "ACTIVE"
+
+    # Step 2: feed returns at t0 + 3m (> 60s gap)
+    state["down"] = False
+    GLOBAL_MARKET_CACHE.update_tick("NSE:NIFTY50-INDEX", {
+        "ltp": 25560.0, "volume": 100500, "timestamp": t_recover,
+        "bid": 25559.5, "ask": 25560.5, "open_interest": 500000, "change_in_open_interest": 10000,
+    })
+    chain_live = {"chain": [{"strike": 25550, "ce_ltp": 210.0, "ce_delta": 0.55, "ce_bid": 209.5}]}
+    with patch("paper_trading.engine.get_data_provider", return_value=FakeProv()), \
+         patch.object(mgr.chain_provider, "get_full_chain", return_value=chain_live), \
+         patch("paper_trading.engine.get_current_utc_time", return_value=t_recover), \
+         patch("paper_trading.engine.send_telegram_alert", side_effect=lambda m, c: alerts.append(m) or 1), \
+         patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "12345"}):
+        mgr.update_active_trades(test_db)
+
+    test_db.refresh(trade)
+    assert trade.status == "CLOSED"
+    assert trade.exit_reason == expected_exit_reason
+    assert trade.outcome_status == expected_outcome
+    assert expected_flag in (trade.audit_flag or "")
+    assert trade.active_gap_started_at is None
+
+
+def test_gap_reconciliation_sets_data_gap_blind_when_candles_unavailable(test_db):
+    t0 = datetime(2026, 12, 17, 6, 30, 0, tzinfo=timezone.utc)
+    t_recover = t0 + timedelta(minutes=3)
+    GLOBAL_MARKET_CACHE.update_tick("NSE:NIFTY50-INDEX", {
+        "ltp": 25550.0, "volume": 100000, "timestamp": t0 - timedelta(seconds=50),
+        "bid": 25549.5, "ask": 25550.5, "open_interest": 500000, "change_in_open_interest": 10000,
+    })
+
+    trade = PaperTrade(
+        symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25550 CE",
+        qty=65, initial_qty=65, entry_price=200.0, current_price=200.0,
+        stop_loss=180.0, target_1=225.0, target_2=250.0, target_3=290.0,
+        trailing_stop=180.0, risk_points=20.0, slippage_pct=0.5,
+        status="ACTIVE", data_source="live", strategy_version="v3.2",
+        entry_time=t0 - timedelta(minutes=2),
+        active_gap_started_at=t0,
+    )
+    test_db.add(trade)
+    test_db.commit()
+    test_db.refresh(trade)
+
+    spot_idx = pd.date_range(end="2026-12-17 12:03+05:30", periods=20, freq="15min")
+    spot_df = pd.DataFrame(
+        {"Open": [25550.0] * 20, "High": [25570.0] * 20, "Low": [25530.0] * 20, "Close": [25550.0] * 20, "Volume": [1000] * 20},
+        index=spot_idx,
+    )
+    fake_prov = type(
+        "FakeProvNoCandles",
+        (),
+        {
+            "is_realtime": True,
+            "websocket_connected": True,
+            "get_history": lambda self, *a, **k: spot_df,
+            "get_option_candles_for_contract": lambda self, *a, **k: pd.DataFrame(),
+        },
+    )()
+
+    GLOBAL_MARKET_CACHE.update_tick("NSE:NIFTY50-INDEX", {
+        "ltp": 25560.0, "volume": 100500, "timestamp": t_recover,
+        "bid": 25559.5, "ask": 25560.5, "open_interest": 500000, "change_in_open_interest": 10000,
+    })
+    chain_live = {"chain": [{"strike": 25550, "ce_ltp": 205.0, "ce_delta": 0.55, "ce_bid": 204.5}]}
+    mgr = PaperTradingManager()
+    with patch("paper_trading.engine.get_data_provider", return_value=fake_prov), \
+         patch.object(mgr.chain_provider, "get_full_chain", return_value=chain_live), \
+         patch("paper_trading.engine.get_current_utc_time", return_value=t_recover):
+        mgr.update_active_trades(test_db)
+
+    test_db.refresh(trade)
+    assert "DATA_GAP_BLIND" in (trade.audit_flag or "")
+    assert trade.active_gap_started_at is None
+
+
+def test_feed_outage_over_2_minutes_alerts_recovery_and_summary(test_db):
+    from signals.market_hours import IST
+    from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
+    from worker.daily_summary import build_daily_v3_summary
+    from worker.main import check_and_notify_feed_outage
+
+    RUNTIME_TELEMETRY.reset()
+    t0 = datetime(2026, 12, 17, 6, 30, 0, tzinfo=timezone.utc)  # 12:00 IST
+    sent = []
+
+    prov_down = type("ProvDown", (), {"is_connected": True, "websocket_connected": False})()
+    prov_up = type("ProvUp", (), {"is_connected": True, "websocket_connected": True})()
+
+    # t=0s and t=60s: under 2m threshold -> no Telegram alert
+    assert check_and_notify_feed_outage(test_db, provider=prov_down, now_utc=t0, notify_fn=sent.append) is None
+    assert check_and_notify_feed_outage(test_db, provider=prov_down, now_utc=t0 + timedelta(seconds=60), notify_fn=sent.append) is None
+    assert len(sent) == 0
+
+    # t=125s (>2m): sends ONE outage alert
+    ev1 = check_and_notify_feed_outage(test_db, provider=prov_down, now_utc=t0 + timedelta(seconds=125), notify_fn=sent.append)
+    assert ev1 == "OUTAGE_STARTED"
+    assert len(sent) == 1 and "LIVE FEED OUTAGE" in sent[0]
+
+    # t=160s still down: must NOT spam
+    assert check_and_notify_feed_outage(test_db, provider=prov_down, now_utc=t0 + timedelta(seconds=160), notify_fn=sent.append) is None
+    assert len(sent) == 1
+
+    # t=200s recovered: sends ONE recovery alert with outage length (3m 20s)
+    ev2 = check_and_notify_feed_outage(test_db, provider=prov_up, now_utc=t0 + timedelta(seconds=200), notify_fn=sent.append)
+    assert ev2 == "OUTAGE_RECOVERED"
+    assert len(sent) == 2 and "LIVE FEED RECOVERED" in sent[1] and "3m 20s" in sent[1]
+
+    # Verify 15:45 summary includes outages & duration
+    msg, metrics = build_daily_v3_summary(test_db, target_date_ist=t0.astimezone(IST).date(), strategy_version="v3.2", runtime_errors=0)
+    assert metrics["outages"] == 1
+    assert metrics["outage_seconds"] == pytest.approx(200.0)
+    assert "Feed Outages (>2m):" in msg
+    assert "3m 20s" in msg
+    RUNTIME_TELEMETRY.reset()

@@ -203,6 +203,8 @@ class PaperTrade(Base):
     extension_atr = Column(Float, nullable=True)
     data_gap_count = Column(Integer, default=0)
     data_gap_warned = Column(Boolean, default=False)
+    last_valid_tick_at = Column(DateTime(timezone=True), nullable=True)
+    active_gap_started_at = Column(DateTime(timezone=True), nullable=True)
     trade_events = Column(String, nullable=True)
     setup_source = Column(String, nullable=True)  # ONE_MIN_SPIKE | DAY_CHANGE_SCAN
     strategy_version = Column(String, default="v3.2")

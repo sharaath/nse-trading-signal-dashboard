@@ -2,7 +2,7 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, List, Dict, Callable, Tuple
 from sqlalchemy.orm import Session
 
@@ -207,7 +207,10 @@ class PaperTradingManager:
                         opt_type=opt_type,
                     )
                     if not rest_quote or float(rest_quote.get("ltp") or 0.0) <= 0.0:
+                        if getattr(trade, "active_gap_started_at", None) is None:
+                            trade.active_gap_started_at = getattr(trade, "last_valid_tick_at", None) or now_utc
                         self.check_live_data_gap(db=db, trade=trade, provider=provider, now_utc=now_utc, notify_fn=dispatch_alert)
+                        db.commit()
                         continue
                     option_ltp = float(rest_quote["ltp"])
                     exit_bid = float(rest_quote.get("bid") or 0.0)
@@ -241,6 +244,26 @@ class PaperTradingManager:
                         from signals.greeks import calculate_black_scholes_price
                         option_ltp = calculate_black_scholes_price(spot_price, strike_num, 3.0/365.0, 0.07, 0.15, opt_type)
                         exit_bid = option_ltp - 0.5
+
+                # Feed is available (live or REST); reconcile any active gap > 60s before resuming tick checks
+                gap_start_raw = getattr(trade, "active_gap_started_at", None)
+                if gap_start_raw is not None:
+                    gap_start_u = gap_start_raw.replace(tzinfo=timezone.utc) if gap_start_raw.tzinfo is None else gap_start_raw.astimezone(timezone.utc)
+                    gap_secs = (now_utc - gap_start_u).total_seconds()
+                    if gap_secs > 60.0:
+                        self.reconcile_post_gap_candles(
+                            db=db,
+                            trade=trade,
+                            gap_start_utc=gap_start_u,
+                            gap_end_utc=now_utc,
+                            provider=provider,
+                            notify_fn=dispatch_alert,
+                        )
+                        if trade.status == "CLOSED":
+                            continue
+                    else:
+                        trade.active_gap_started_at = None
+                trade.last_valid_tick_at = now_utc
 
                 now_utc = get_current_utc_time()
                 if trade.option_contract not in self.sanity_checker._last_valid and (trade.current_price or trade.entry_price):
@@ -442,6 +465,209 @@ class PaperTradingManager:
         finally:
             executor.shutdown(wait=False)
         return None
+
+    @staticmethod
+    def _append_audit_flag(existing: Optional[str], new_flag: str) -> str:
+        parts = [p.strip() for p in str(existing or "").split(",") if p.strip()]
+        if new_flag not in parts:
+            parts.append(new_flag)
+        return ",".join(parts)
+
+    @staticmethod
+    def _append_trade_event(trade: PaperTrade, event_dict: Dict[str, Any]) -> None:
+        existing_events: List[Dict[str, Any]] = []
+        if getattr(trade, "trade_events", None):
+            try:
+                parsed = json.loads(trade.trade_events)
+                if isinstance(parsed, list):
+                    existing_events = parsed
+            except Exception:
+                existing_events = []
+        existing_events.append(event_dict)
+        trade.trade_events = json.dumps(existing_events)
+
+    @staticmethod
+    def _apply_slice_costs_and_pnl(
+        trade: PaperTrade,
+        fill_price: float,
+        qty_to_close: int,
+    ) -> Dict[str, float]:
+        brokerage_val = 20.0
+        stt_val = round(0.000625 * fill_price * qty_to_close, 2)
+        exchange_charges_val = round(0.00053 * fill_price * qty_to_close, 2)
+        gst_val = round(0.18 * (brokerage_val + exchange_charges_val), 2)
+        slice_costs = round(brokerage_val + stt_val + exchange_charges_val + gst_val, 2)
+
+        trade.brokerage = (trade.brokerage or 0.0) + brokerage_val
+        trade.stt = (trade.stt or 0.0) + stt_val
+        trade.exchange_charges = (trade.exchange_charges or 0.0) + exchange_charges_val
+        trade.gst = (trade.gst or 0.0) + gst_val
+        trade.total_transaction_cost = (trade.total_transaction_cost or 0.0) + slice_costs
+
+        slice_gross = round((fill_price - trade.entry_price) * qty_to_close, 2)
+        trade.gross_pnl = (trade.gross_pnl or 0.0) + slice_gross
+        trade.qty -= qty_to_close
+        trade.net_pnl = round(trade.gross_pnl - trade.total_transaction_cost, 2)
+        trade.pnl = trade.net_pnl
+        return {"gross_pnl": slice_gross, "costs": slice_costs}
+
+    @staticmethod
+    def _finalize_trade_close(
+        trade: PaperTrade,
+        reason_str: str,
+        exit_price: float,
+        exit_time: datetime,
+    ) -> None:
+        trade.status = "CLOSED"
+        trade.exit_reason = reason_str
+        trade.exit_time = exit_time
+        trade.exit_price = exit_price
+        trade.current_price = exit_price
+        initial_inv = (trade.entry_price or 0.0) * (trade.initial_qty or 0)
+        trade.roi = round(((trade.pnl / initial_inv) * 100.0) if initial_inv > 0 else 0.0, 2)
+        risk_pts = trade.risk_points if getattr(trade, "risk_points", 0) and trade.risk_points > 0 else max(
+            1.0, abs((trade.entry_price or 0.0) - (trade.trailing_stop or trade.stop_loss or 0.0))
+        )
+        init_q = trade.initial_qty or 1
+        trade.realized_r = round((trade.net_pnl or 0.0) / (risk_pts * init_q), 2)
+
+    def reconcile_post_gap_candles(
+        self,
+        db: Session,
+        trade: PaperTrade,
+        gap_start_utc: datetime,
+        gap_end_utc: datetime,
+        provider: Any,
+        notify_fn: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        """
+        Called when live data resumes after a gap > 60s while `trade` was ACTIVE.
+        Fetches 1m option candles over [gap_start_utc, gap_end_utc].
+        - If a candle touched SL or a target, closes the trade at that level with `_GAP_RECONCILED`
+          exit_reason suffix and flags `audit_flag = 'GAP_RECONCILED'`.
+        - If candles are unavailable, flags `audit_flag = 'DATA_GAP_BLIND'`.
+        """
+        if trade.status != "ACTIVE" or trade.qty <= 0:
+            trade.active_gap_started_at = None
+            db.commit()
+            return "SKIPPED"
+
+        sym_clean = "NIFTY" if "NIFTY" in (trade.symbol or "").upper() else ("BANKNIFTY" if "BANK" in (trade.symbol or "").upper() else (trade.symbol or "NIFTY"))
+        lookback_mins = max(30, int(((gap_end_utc - gap_start_utc).total_seconds() / 60.0) + 15))
+        candles = None
+        try:
+            if provider is not None and hasattr(provider, "get_option_candles_for_contract"):
+                candles = provider.get_option_candles_for_contract(
+                    trade.option_contract, symbol=sym_clean, interval="1m", lookback_minutes=lookback_mins
+                )
+        except Exception as ex:
+            logger.warning(f"Gap reconciliation candle fetch failed for {trade.option_contract}: {ex}")
+            candles = None
+
+        gap_bars: List[Tuple[datetime, float, float]] = []
+        if candles is not None and not candles.empty:
+            start_pad = gap_start_utc - timedelta(seconds=60)
+            for idx_ts, row in candles.iterrows():
+                try:
+                    dt_py = idx_ts.to_pydatetime() if hasattr(idx_ts, "to_pydatetime") else idx_ts
+                    if dt_py.tzinfo is None:
+                        dt_py = dt_py.replace(tzinfo=IST).astimezone(timezone.utc)
+                    else:
+                        dt_py = dt_py.astimezone(timezone.utc)
+                    if start_pad <= dt_py <= gap_end_utc:
+                        gap_bars.append((dt_py, float(row["High"]), float(row["Low"])))
+                except Exception:
+                    continue
+            gap_bars.sort(key=lambda x: x[0])
+
+        if not gap_bars:
+            trade.audit_flag = self._append_audit_flag(trade.audit_flag, "DATA_GAP_BLIND")
+            trade.active_gap_started_at = None
+            self._append_trade_event(trade, {
+                "event": "GAP_RECONCILE_UNAVAILABLE",
+                "timestamp": gap_end_utc.isoformat(),
+                "gap_start": gap_start_utc.isoformat(),
+                "gap_end": gap_end_utc.isoformat(),
+                "contract": trade.option_contract,
+            })
+            db.commit()
+            logger.warning(f"[GAP_RECONCILE_UNAVAILABLE] Trade #{trade.id} flagged DATA_GAP_BLIND (1m candles missing).")
+            return "DATA_GAP_BLIND"
+
+        for bar_ts, bar_high, bar_low in gap_bars:
+            # 1. Conservative intrabar check: SL first
+            if trade.stop_loss and bar_low <= float(trade.stop_loss):
+                level = round(float(trade.stop_loss), 2)
+                base_reason = "TRAILED_SL_EXIT" if trade.partial_exit_1 else "SL_EXIT"
+                exit_reason = f"{base_reason}_GAP_RECONCILED"
+                if not trade.partial_exit_1:
+                    trade.outcome_status = "SL_HIT"
+                trade.slippage_r = 0.0
+                self._apply_slice_costs_and_pnl(trade, level, trade.qty)
+                self._finalize_trade_close(trade, exit_reason, level, bar_ts)
+                trade.audit_flag = self._append_audit_flag(trade.audit_flag, "GAP_RECONCILED")
+                trade.active_gap_started_at = None
+                self._append_trade_event(trade, {
+                    "event": "GAP_RECONCILED",
+                    "trigger": base_reason,
+                    "level": level,
+                    "candle_time": bar_ts.isoformat(),
+                    "exit_reason": exit_reason,
+                })
+                db.commit()
+                if notify_fn:
+                    notify_fn(
+                        f"🔎 *GAP RECONCILED ({exit_reason})*\n\n"
+                        f"Contract: `{trade.option_contract}`\n"
+                        f"Closed at level ₹{level:.2f} from 1m gap candle ({bar_ts.astimezone(IST).strftime('%H:%M IST')})\n"
+                        f"Net P&L: *₹{trade.net_pnl:,.2f}* ({trade.realized_r:+.2f}R)"
+                    )
+                return "SL_RECONCILED"
+
+            # 2. Target check (highest un-hit target touched on bar)
+            target_candidates = []
+            if trade.target_3 and float(trade.target_3) > 0:
+                target_candidates.append(("T3_HIT", float(trade.target_3)))
+            if trade.target_2 and not trade.partial_exit_2 and float(trade.target_2) > 0:
+                target_candidates.append(("T2_HIT", float(trade.target_2)))
+            if trade.target_1 and not trade.partial_exit_1 and float(trade.target_1) > 0:
+                target_candidates.append(("T1_HIT", float(trade.target_1)))
+
+            hit_target = next(((out_s, lvl) for out_s, lvl in target_candidates if bar_high >= lvl), None)
+            if hit_target is not None:
+                out_s, level = hit_target
+                level = round(level, 2)
+                exit_reason = "TP_EXIT_GAP_RECONCILED"
+                trade.outcome_status = out_s
+                self._apply_slice_costs_and_pnl(trade, level, trade.qty)
+                self._finalize_trade_close(trade, exit_reason, level, bar_ts)
+                trade.audit_flag = self._append_audit_flag(trade.audit_flag, "GAP_RECONCILED")
+                trade.active_gap_started_at = None
+                self._append_trade_event(trade, {
+                    "event": "GAP_RECONCILED",
+                    "trigger": out_s,
+                    "level": level,
+                    "candle_time": bar_ts.isoformat(),
+                    "exit_reason": exit_reason,
+                })
+                db.commit()
+                if notify_fn:
+                    notify_fn(
+                        f"🔎 *GAP RECONCILED ({exit_reason})*\n\n"
+                        f"Contract: `{trade.option_contract}`\n"
+                        f"Target {out_s} touched at ₹{level:.2f} during gap ({bar_ts.astimezone(IST).strftime('%H:%M IST')})\n"
+                        f"Net P&L: *₹{trade.net_pnl:,.2f}* ({trade.realized_r:+.2f}R)"
+                    )
+                return "TP_RECONCILED"
+
+        trade.active_gap_started_at = None
+        self._append_trade_event(trade, {
+            "event": "GAP_RECONCILED_NO_HIT",
+            "timestamp": gap_end_utc.isoformat(),
+            "bars_checked": len(gap_bars),
+        })
+        db.commit()
+        return "NO_HIT"
 
     def check_live_data_gap(
         self,

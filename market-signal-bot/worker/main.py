@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy.orm import Session
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, Optional
 
 from db.database import SessionLocal, validate_paper_mode
 validate_paper_mode()
@@ -420,6 +420,67 @@ def perform_market_audit(db: Session, provider=None):
                     send_telegram_alert(alert_msg, chat_id)
                 except Exception as ex:
                     print(f"Failed to send Telegram alert: {ex}")
+
+    if is_realtime_provider(provider) and is_market_hours():
+        check_and_notify_feed_outage(db, provider=provider, now_utc=datetime.now(timezone.utc))
+
+
+def check_and_notify_feed_outage(
+    db: Session,
+    provider: Any = None,
+    now_utc: Optional[datetime] = None,
+    min_outage_seconds: float = 120.0,
+    notify_fn: Optional[Any] = None,
+) -> Optional[str]:
+    """
+    Evaluates live-feed outage duration across audited markets / WebSocket state.
+    Sends ONE Telegram alert when feed is down > 2 minutes, and ONE recovery alert
+    with the outage length when restored.
+    """
+    prov = provider if provider is not None else get_data_provider()
+    is_down = False
+    if not getattr(prov, "is_connected", True) or not getattr(prov, "websocket_connected", True):
+        is_down = True
+    else:
+        dq_nifty = db.query(DataQuality).filter(DataQuality.symbol == "NIFTY").first()
+        if dq_nifty and dq_nifty.data_status in ("DISCONNECTED", "UNAVAILABLE"):
+            is_down = True
+
+    event_kind, info = RUNTIME_TELEMETRY.evaluate_feed_outage(
+        is_feed_down=is_down,
+        now_utc=now_utc,
+        min_outage_seconds=min_outage_seconds,
+    )
+    if not event_kind or not info:
+        return None
+
+    if event_kind == "OUTAGE_STARTED":
+        msg = (
+            f"🔴 *LIVE FEED OUTAGE (>2m)*\n\n"
+            f"Market data feed has been down for *{info['duration_str']}*.\n"
+            f"Open positions fall back to REST option LTP polling; gap reconciliation runs on recovery."
+        )
+    else:
+        msg = (
+            f"🟢 *LIVE FEED RECOVERED*\n\n"
+            f"Live market data feed has been restored.\n"
+            f"*Outage Length:* `{info['duration_str']}` ({info['duration_seconds']}s)"
+        )
+
+    logger.warning(f"[FEED_{event_kind}] {info}")
+    if notify_fn is not None:
+        notify_fn(msg)
+    else:
+        chat_ids = [s.chat_id for s in db.query(UserSubscription).filter(UserSubscription.is_active == True).all()]
+        fallback_chat = os.environ.get("TELEGRAM_CHAT_ID")
+        if fallback_chat and fallback_chat not in chat_ids:
+            chat_ids.append(fallback_chat)
+        for cid in chat_ids:
+            try:
+                send_telegram_alert(msg, cid)
+            except Exception as ex:
+                logger.warning(f"Failed sending outage Telegram alert to {cid}: {ex}")
+    return event_kind
 
 def get_enabled_strategies(db: Session) -> list:
     strategies = db.query(StrategyState).filter(StrategyState.is_enabled == True).all()

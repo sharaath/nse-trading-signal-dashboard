@@ -7,7 +7,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import pandas as pd
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 from signals.providers.base import MarketDataProvider
 from signals.providers.realtime_provider import GLOBAL_MARKET_CACHE
@@ -693,16 +693,12 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             logger.debug(f"Futures volume lookup skipped for {base_sym}: {e}")
         return pd.DataFrame()
 
-    def get_option_ltp_rest(
+    def _resolve_option_scrip(
         self,
         option_contract: str,
         symbol: str = "NIFTY",
-        timeout_seconds: float = 5.0,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Polls live option LTP via SmartAPI REST (`ltpData`) with explicit timeout handling.
-        Used as a fallback when WebSocket ticks are stale (> 30s) during open paper trades.
-        """
+    ) -> Optional[Tuple[str, str, str]]:
+        """Resolves (exchange, tradingsymbol, symboltoken) for an option contract like 'NIFTY 25550 CE'."""
         if not self.is_connected or not self.smart_client:
             return None
 
@@ -718,36 +714,66 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             base_sym = "SENSEX"
         scrip_exch = "BFO" if base_sym == "SENSEX" else "NFO"
 
+        from signals.option_chain_provider import NSEOptionChainProvider
+        scrips = NSEOptionChainProvider._angel_scrip_cache.get(base_sym, [])
+        if not scrips:
+            s_res = ANGEL_RATE_LIMITER.call(self.smart_client.searchScrip, scrip_exch, base_sym)
+            if s_res and s_res.get("status") and s_res.get("data"):
+                scrips = s_res["data"]
+                NSEOptionChainProvider._angel_scrip_cache[base_sym] = scrips
+
+        today_d = datetime.now(IST).date()
+        best_match = None
+        best_exp = None
+        for item in scrips:
+            ts = str(item.get("tradingsymbol", "")).upper()
+            mm = re.match(rf"^{base_sym}(\d{{2}}[A-Z]{{3}}\d{{2}}){strike_str}{opt_type}$", ts)
+            if not mm:
+                continue
+            try:
+                exp_d = datetime.strptime(mm.group(1), "%d%b%y").date()
+                if exp_d >= today_d and (best_exp is None or exp_d < best_exp):
+                    best_exp = exp_d
+                    best_match = item
+            except Exception:
+                continue
+
+        if not best_match:
+            return None
+        return scrip_exch, str(best_match.get("tradingsymbol")), str(best_match.get("symboltoken"))
+
+    def get_option_candles_for_contract(
+        self,
+        option_contract: str,
+        symbol: str = "NIFTY",
+        interval: str = "1m",
+        lookback_minutes: int = 120,
+    ) -> pd.DataFrame:
+        """Fetches historical candles for a contract string (e.g. 'NIFTY 25550 CE') for gap reconciliation."""
+        resolved = self._resolve_option_scrip(option_contract, symbol=symbol)
+        if not resolved:
+            return pd.DataFrame()
+        scrip_exch, _, tok = resolved
+        return self.get_contract_candles(scrip_exch, tok, interval=interval, lookback_minutes=lookback_minutes)
+
+    def get_option_ltp_rest(
+        self,
+        option_contract: str,
+        symbol: str = "NIFTY",
+        timeout_seconds: float = 5.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Polls live option LTP via SmartAPI REST (`ltpData`) with explicit timeout handling.
+        Used as a fallback when WebSocket ticks are stale (> 30s) during open paper trades.
+        """
+        if not self.is_connected or not self.smart_client:
+            return None
+
         def _poll() -> Optional[Dict[str, Any]]:
-            from signals.option_chain_provider import NSEOptionChainProvider
-            scrips = NSEOptionChainProvider._angel_scrip_cache.get(base_sym, [])
-            if not scrips:
-                s_res = ANGEL_RATE_LIMITER.call(self.smart_client.searchScrip, scrip_exch, base_sym)
-                if s_res and s_res.get("status") and s_res.get("data"):
-                    scrips = s_res["data"]
-                    NSEOptionChainProvider._angel_scrip_cache[base_sym] = scrips
-
-            today_d = datetime.now(IST).date()
-            best_match = None
-            best_exp = None
-            for item in scrips:
-                ts = str(item.get("tradingsymbol", "")).upper()
-                mm = re.match(rf"^{base_sym}(\d{{2}}[A-Z]{{3}}\d{{2}}){strike_str}{opt_type}$", ts)
-                if not mm:
-                    continue
-                try:
-                    exp_d = datetime.strptime(mm.group(1), "%d%b%y").date()
-                    if exp_d >= today_d and (best_exp is None or exp_d < best_exp):
-                        best_exp = exp_d
-                        best_match = item
-                except Exception:
-                    continue
-
-            if not best_match:
+            resolved = self._resolve_option_scrip(option_contract, symbol=symbol)
+            if not resolved:
                 return None
-
-            tok = str(best_match.get("symboltoken"))
-            tsym = str(best_match.get("tradingsymbol"))
+            scrip_exch, tsym, tok = resolved
             res = ANGEL_RATE_LIMITER.call(self.smart_client.ltpData, scrip_exch, tsym, tok)
             if res and res.get("status") and res.get("data"):
                 ltp_val = float(res["data"].get("ltp") or 0.0)

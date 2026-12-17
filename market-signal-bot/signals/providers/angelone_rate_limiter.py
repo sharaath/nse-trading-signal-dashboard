@@ -4,7 +4,7 @@ import threading
 import logging
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, IntegrityError
@@ -21,6 +21,9 @@ class RuntimeTelemetry:
         self._lock = threading.Lock()
         self._errors_by_date: Dict[str, List[Dict[str, Any]]] = {}
         self._ws_events: List[Dict[str, Any]] = []
+        self._outages_by_date: Dict[str, List[Dict[str, Any]]] = {}
+        self._active_outage_start_utc: Optional[datetime] = None
+        self._active_outage_alerted: bool = False
 
     def _today_ist_str(self) -> str:
         return datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d")
@@ -61,10 +64,103 @@ class RuntimeTelemetry:
         with self._lock:
             return list(self._ws_events)
 
+    @staticmethod
+    def format_duration(seconds: float) -> str:
+        secs = max(0, int(round(seconds)))
+        mins, rem = divmod(secs, 60)
+        hrs, mins = divmod(mins, 60)
+        if hrs > 0:
+            return f"{hrs}h {mins}m {rem}s"
+        if mins > 0:
+            return f"{mins}m {rem}s"
+        return f"{rem}s"
+
+    def evaluate_feed_outage(
+        self,
+        is_feed_down: bool,
+        now_utc: Optional[datetime] = None,
+        min_outage_seconds: float = 120.0,
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """
+        Tracks live-feed outage windows (> `min_outage_seconds`, default 2m).
+        Returns ("OUTAGE_STARTED", info) once per outage after threshold,
+        ("OUTAGE_RECOVERED", info) when the feed recovers after an alerted outage,
+        or (None, None).
+        """
+        now_u = now_utc or datetime.now(timezone.utc)
+        if now_u.tzinfo is None:
+            now_u = now_u.replace(tzinfo=timezone.utc)
+
+        with self._lock:
+            if is_feed_down:
+                if self._active_outage_start_utc is None:
+                    self._active_outage_start_utc = now_u
+                    self._active_outage_alerted = False
+                    return None, None
+                elapsed = max(0.0, (now_u - self._active_outage_start_utc).total_seconds())
+                if elapsed > min_outage_seconds and not self._active_outage_alerted:
+                    self._active_outage_alerted = True
+                    date_str = self._active_outage_start_utc.astimezone(IST).strftime("%Y-%m-%d")
+                    return "OUTAGE_STARTED", {
+                        "started_at": self._active_outage_start_utc.isoformat(),
+                        "duration_seconds": round(elapsed, 1),
+                        "duration_str": self.format_duration(elapsed),
+                        "date_ist": date_str,
+                    }
+                return None, None
+
+            if self._active_outage_start_utc is not None:
+                start_u = self._active_outage_start_utc
+                was_alerted = self._active_outage_alerted
+                elapsed = max(0.0, (now_u - start_u).total_seconds())
+                date_str = start_u.astimezone(IST).strftime("%Y-%m-%d")
+                self._active_outage_start_utc = None
+                self._active_outage_alerted = False
+                if was_alerted:
+                    record = {
+                        "started_at": start_u.isoformat(),
+                        "ended_at": now_u.isoformat(),
+                        "duration_seconds": round(elapsed, 1),
+                        "duration_str": self.format_duration(elapsed),
+                    }
+                    bucket = self._outages_by_date.setdefault(date_str, [])
+                    bucket.append(record)
+                    if len(bucket) > 200:
+                        del bucket[:-200]
+                    return "OUTAGE_RECOVERED", {**record, "date_ist": date_str}
+            return None, None
+
+    def get_outage_summary(
+        self,
+        date_ist: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        key = date_ist or self._today_ist_str()
+        now_u = now_utc or datetime.now(timezone.utc)
+        if now_u.tzinfo is None:
+            now_u = now_u.replace(tzinfo=timezone.utc)
+        with self._lock:
+            closed = list(self._outages_by_date.get(key, []))
+            total_secs = sum(float(o.get("duration_seconds") or 0.0) for o in closed)
+            count = len(closed)
+            if self._active_outage_start_utc is not None and self._active_outage_alerted:
+                if self._active_outage_start_utc.astimezone(IST).strftime("%Y-%m-%d") == key:
+                    count += 1
+                    total_secs += max(0.0, (now_u - self._active_outage_start_utc).total_seconds())
+            return {
+                "outage_count": count,
+                "total_outage_seconds": round(total_secs, 1),
+                "total_outage_str": self.format_duration(total_secs),
+                "events": closed,
+            }
+
     def reset(self):
         with self._lock:
             self._errors_by_date.clear()
             self._ws_events.clear()
+            self._outages_by_date.clear()
+            self._active_outage_start_utc = None
+            self._active_outage_alerted = False
 
 
 RUNTIME_TELEMETRY = RuntimeTelemetry()
