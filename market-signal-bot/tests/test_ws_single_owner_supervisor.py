@@ -319,3 +319,49 @@ def test_health_endpoint_exposes_ws_supervisor_and_pid_fields(test_db):
     assert res["last_connect_time"] == "2026-12-23T04:18:10+00:00"
     assert res["cooldown_until"] == "2026-12-23T04:20:10+00:00"
     assert res["late_job_count_today"] == 3
+
+
+def test_concurrent_get_data_provider_creates_only_one_instance():
+    import signals.providers as prov_mod
+
+    orig_inst = prov_mod._GLOBAL_PROVIDER_INSTANCE
+    orig_cfg = prov_mod._GLOBAL_PROVIDER_CONFIG
+    created = []
+    barrier = threading.Barrier(6)
+
+    class SlowFakeAngel:
+        def __init__(self):
+            time.sleep(0.05)
+            self.supervisor_state = "CONNECTED"
+            created.append(self)
+
+        def shutdown(self):
+            self.supervisor_state = "STOPPED"
+
+    try:
+        prov_mod._GLOBAL_PROVIDER_INSTANCE = None
+        prov_mod._GLOBAL_PROVIDER_CONFIG = None
+        results = []
+
+        def _worker():
+            barrier.wait()
+            results.append(prov_mod.get_data_provider())
+
+        with patch.dict(os.environ, {
+            "MARKET_DATA_PROVIDER": "angelone",
+            "ANGEL_API_KEY": "k1",
+            "ANGEL_JWT_TOKEN": "jwt1",
+            "SYSTEM_MODE": "PAPER",
+        }), patch("signals.providers.angelone_provider.AngelOneMarketDataProvider", SlowFakeAngel):
+            threads = [threading.Thread(target=_worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        assert len(created) == 1, f"Expected exactly 1 provider instance, got {len(created)}"
+        assert all(r is created[0] for r in results)
+        assert created[0].supervisor_state == "CONNECTED"
+    finally:
+        prov_mod._GLOBAL_PROVIDER_INSTANCE = orig_inst
+        prov_mod._GLOBAL_PROVIDER_CONFIG = orig_cfg

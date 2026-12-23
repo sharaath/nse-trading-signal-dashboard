@@ -1,4 +1,5 @@
 import os
+import threading
 from typing import Optional
 from signals.providers.base import MarketDataProvider
 from signals.providers.yfinance_provider import YFinanceDataProvider
@@ -7,6 +8,8 @@ from signals.providers.realtime_provider import RealTimeMarketDataProvider
 
 _GLOBAL_PROVIDER_INSTANCE: Optional[MarketDataProvider] = None
 _GLOBAL_PROVIDER_CONFIG: Optional[str] = None
+_PROVIDER_FACTORY_LOCK = threading.RLock()
+
 
 def _resolve_canonical_provider_type() -> str:
     provider_type = os.environ.get("MARKET_DATA_PROVIDER", "yfinance").lower()
@@ -30,40 +33,48 @@ def _build_cache_key(canonical_type: str) -> str:
 def sync_provider_cache_key(instance: Optional[MarketDataProvider] = None) -> None:
     """Keeps the global provider cache key aligned after in-place Angel One token refreshes."""
     global _GLOBAL_PROVIDER_CONFIG
-    if _GLOBAL_PROVIDER_INSTANCE is None:
-        return
-    if instance is not None and _GLOBAL_PROVIDER_INSTANCE is not instance:
-        return
-    canonical_type = _resolve_canonical_provider_type()
-    _GLOBAL_PROVIDER_CONFIG = _build_cache_key(canonical_type)
+    with _PROVIDER_FACTORY_LOCK:
+        if _GLOBAL_PROVIDER_INSTANCE is None:
+            return
+        if instance is not None and _GLOBAL_PROVIDER_INSTANCE is not instance:
+            return
+        canonical_type = _resolve_canonical_provider_type()
+        _GLOBAL_PROVIDER_CONFIG = _build_cache_key(canonical_type)
 
 
 def get_data_provider(force_new: bool = False) -> MarketDataProvider:
-    """Factory method to load the active provider via environment configuration."""
+    """Thread-safe factory method to load the active singleton provider via environment configuration."""
     global _GLOBAL_PROVIDER_INSTANCE, _GLOBAL_PROVIDER_CONFIG
-    canonical_type = _resolve_canonical_provider_type()
-    cache_key = _build_cache_key(canonical_type)
+    with _PROVIDER_FACTORY_LOCK:
+        canonical_type = _resolve_canonical_provider_type()
+        cache_key = _build_cache_key(canonical_type)
 
-    if not force_new and _GLOBAL_PROVIDER_INSTANCE is not None and _GLOBAL_PROVIDER_CONFIG == cache_key:
-        return _GLOBAL_PROVIDER_INSTANCE
+        if not force_new and _GLOBAL_PROVIDER_INSTANCE is not None and _GLOBAL_PROVIDER_CONFIG == cache_key:
+            return _GLOBAL_PROVIDER_INSTANCE
 
-    # Clean up prior provider socket if active
-    if _GLOBAL_PROVIDER_INSTANCE is not None and hasattr(_GLOBAL_PROVIDER_INSTANCE, "_close_existing_socket"):
-        try:
-            _GLOBAL_PROVIDER_INSTANCE._close_existing_socket()
-        except Exception:
-            pass
+        # Clean up prior provider socket and supervisor cleanly if active
+        if _GLOBAL_PROVIDER_INSTANCE is not None:
+            if hasattr(_GLOBAL_PROVIDER_INSTANCE, "shutdown"):
+                try:
+                    _GLOBAL_PROVIDER_INSTANCE.shutdown()
+                except Exception:
+                    pass
+            elif hasattr(_GLOBAL_PROVIDER_INSTANCE, "_close_existing_socket"):
+                try:
+                    _GLOBAL_PROVIDER_INSTANCE._close_existing_socket()
+                except Exception:
+                    pass
 
-    if canonical_type == "mock":
-        instance = MockDataProvider()
-    elif canonical_type == "realtime":
-        instance = RealTimeMarketDataProvider()
-    elif canonical_type == "angelone":
-        from signals.providers.angelone_provider import AngelOneMarketDataProvider
-        instance = AngelOneMarketDataProvider()
-    else:
-        instance = YFinanceDataProvider()
+        if canonical_type == "mock":
+            instance = MockDataProvider()
+        elif canonical_type == "realtime":
+            instance = RealTimeMarketDataProvider()
+        elif canonical_type == "angelone":
+            from signals.providers.angelone_provider import AngelOneMarketDataProvider
+            instance = AngelOneMarketDataProvider()
+        else:
+            instance = YFinanceDataProvider()
 
-    _GLOBAL_PROVIDER_INSTANCE = instance
-    _GLOBAL_PROVIDER_CONFIG = cache_key
-    return instance
+        _GLOBAL_PROVIDER_INSTANCE = instance
+        _GLOBAL_PROVIDER_CONFIG = cache_key
+        return instance
