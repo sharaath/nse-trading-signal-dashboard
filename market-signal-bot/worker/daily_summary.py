@@ -36,6 +36,7 @@ def build_daily_v3_summary(
     runtime_errors: Optional[int] = None,
     outage_count: Optional[int] = None,
     outage_seconds: Optional[float] = None,
+    late_jobs: Optional[int] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Computes the daily 15:45 IST summary strictly for `strategy_version` ('v3'):
@@ -78,6 +79,7 @@ def build_daily_v3_summary(
     outages = int(outage_count) if outage_count is not None else int(outage_stats["outage_count"])
     outage_secs = float(outage_seconds) if outage_seconds is not None else float(outage_stats["total_outage_seconds"])
     outage_dur_str = RUNTIME_TELEMETRY.format_duration(outage_secs)
+    late_job_count = int(late_jobs) if late_jobs is not None else RUNTIME_TELEMETRY.get_late_job_count(date_str)
 
     # Per-setup_source breakdown (ONE_MIN_SPIKE vs DAY_CHANGE_SCAN; unattributed legacy/null ignored unless present)
     setup_sources: Dict[str, Dict[str, Any]] = {}
@@ -117,6 +119,7 @@ def build_daily_v3_summary(
         "outages": outages,
         "outage_seconds": round(outage_secs, 1),
         "outage_duration": outage_dur_str,
+        "late_jobs": late_job_count,
         "errors": errors,
         "setup_sources": setup_sources,
     }
@@ -131,6 +134,7 @@ def build_daily_v3_summary(
         f"• *Net P&L:* *₹{metrics['net_pnl']:+,.2f}*",
         f"• *Data Gaps (>30s):* `{metrics['data_gaps']}`",
         f"• *Feed Outages (>2m):* `{metrics['outages']}` ({metrics['outage_duration']})",
+        f"• *Late Jobs (>20s):* `{metrics['late_jobs']}`",
         f"• *Errors:* `{metrics['errors']}`",
     ]
     if setup_sources:

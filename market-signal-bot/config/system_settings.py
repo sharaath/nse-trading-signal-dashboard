@@ -47,11 +47,12 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "angel_max_req_per_sec": "3.0",
     "angel_candle_cache_seconds": "15.0",
     "data_gap_stale_seconds": "30.0",
+    "ws_429_cooldown_seconds": "120.0",
     "daily_summary_time_ist": "15:45",
 
     # Risk & Session limits
     "max_daily_loss": "5000",
-    "max_daily_trades": "3",
+    "max_daily_trades": "50",
     "max_simultaneous_trades": "2",
     "min_risk_reward": "2.0",
     "signal_threshold": "75",
@@ -167,10 +168,12 @@ def seed_default_settings(db):
 
 NON_STRATEGY_SETTING_KEYS = frozenset({
     "worker_heartbeat",
+    "worker_ws_status",
     "strategy_version",
     "angel_max_req_per_sec",
     "angel_candle_cache_seconds",
     "data_gap_stale_seconds",
+    "ws_429_cooldown_seconds",
     "daily_summary_time_ist",
     "telegram_chat_id",
     "max_acceptable_age_spot",

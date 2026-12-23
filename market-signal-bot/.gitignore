@@ -1,5 +1,8 @@
 # Local environment secrets and databases
 .env
+.env.bak
+.env.lock
+worker.lock
 *.db
 local_test.db
 

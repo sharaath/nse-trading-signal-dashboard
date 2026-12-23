@@ -1,5 +1,6 @@
 import os
-from dotenv import load_dotenv
+from pathlib import Path
+from dotenv import dotenv_values, load_dotenv
 load_dotenv()
 import requests
 import time
@@ -77,6 +78,93 @@ class NSEOptionChainProvider:
             logger.error(f"Failed to initialize NSE session: {e}")
             return False
 
+    @staticmethod
+    def _is_invalid_token_response(res: Any) -> bool:
+        if not isinstance(res, dict):
+            return False
+        err_code = str(res.get("errorCode") or res.get("errorcode") or "").upper()
+        msg = str(res.get("message") or "").lower()
+        return err_code in ("AG8001", "AG8002", "AG8003") or "invalid token" in msg
+
+    @staticmethod
+    def _build_smart_client(api_key: str, jwt: str, feed: Optional[str]) -> Any:
+        sc = SmartConnect(api_key=api_key)
+        sc.setAccessToken(jwt)
+        if feed:
+            sc.setFeedToken(feed)
+        return sc
+
+    @staticmethod
+    def _reload_angel_tokens_from_env_file() -> tuple:
+        """Reads only ANGEL_JWT_TOKEN/ANGEL_FEED_TOKEN from .env without clobbering other env vars."""
+        env_path = Path(__file__).resolve().parent.parent / ".env"
+        new_jwt = ""
+        new_feed = None
+        if env_path.exists():
+            vals = dotenv_values(env_path)
+            raw_jwt = vals.get("ANGEL_JWT_TOKEN")
+            raw_feed = vals.get("ANGEL_FEED_TOKEN")
+            if raw_jwt:
+                new_jwt = str(raw_jwt).replace("Bearer ", "").strip()
+                os.environ["ANGEL_JWT_TOKEN"] = str(raw_jwt).strip()
+            if raw_feed:
+                new_feed = str(raw_feed).strip()
+                os.environ["ANGEL_FEED_TOKEN"] = new_feed
+            if new_jwt:
+                try:
+                    import signals.providers as prov_mod
+                    inst = getattr(prov_mod, "_GLOBAL_PROVIDER_INSTANCE", None)
+                    if inst is not None and hasattr(inst, "smart_client") and hasattr(inst, "jwt_token"):
+                        inst.jwt_token = os.environ["ANGEL_JWT_TOKEN"]
+                        if new_feed:
+                            inst.feed_token = new_feed
+                        if inst.smart_client is not None:
+                            inst.smart_client.setAccessToken(new_jwt)
+                            if new_feed:
+                                inst.smart_client.setFeedToken(new_feed)
+                        prov_mod.sync_provider_cache_key(inst)
+                except Exception as ex:
+                    logger.debug(f"Could not sync global Angel One provider after .env reload: {ex}")
+        return new_jwt, new_feed
+
+    def _call_smartapi_with_token_retry(
+        self,
+        api_key: str,
+        sc: Any,
+        jwt: str,
+        method_name: str,
+        *args: Any,
+    ) -> tuple:
+        """Calls a SmartAPI method via ANGEL_RATE_LIMITER; on AG8001 reloads .env and retries, then refreshes session."""
+        res = ANGEL_RATE_LIMITER.call(getattr(sc, method_name), *args)
+        if not self._is_invalid_token_response(res):
+            return res, sc, jwt
+
+        logger.warning(f"Angel One {method_name} returned invalid token ({res.get('errorCode') or res.get('errorcode')}). Reloading .env...")
+        reloaded_jwt, reloaded_feed = self._reload_angel_tokens_from_env_file()
+        if reloaded_jwt and reloaded_jwt != jwt:
+            sc = self._build_smart_client(api_key, reloaded_jwt, reloaded_feed)
+            jwt = reloaded_jwt
+            res = ANGEL_RATE_LIMITER.call(getattr(sc, method_name), *args)
+            if not self._is_invalid_token_response(res):
+                return res, sc, jwt
+
+        # .env still held the rejected token (or retry still returned AG8001): attempt in-process TOTP refresh
+        try:
+            import signals.providers as prov_mod
+            prov = getattr(prov_mod, "_GLOBAL_PROVIDER_INSTANCE", None)
+            if prov is not None and hasattr(prov, "refresh_session") and prov.refresh_session():
+                refreshed_jwt = os.environ.get("ANGEL_JWT_TOKEN", "").replace("Bearer ", "").strip()
+                refreshed_feed = os.environ.get("ANGEL_FEED_TOKEN")
+                if refreshed_jwt:
+                    sc = self._build_smart_client(api_key, refreshed_jwt, refreshed_feed)
+                    jwt = refreshed_jwt
+                    res = ANGEL_RATE_LIMITER.call(getattr(sc, method_name), *args)
+        except Exception as ex:
+            logger.error(f"Error refreshing Angel One session from option chain provider: {ex}")
+
+        return res, sc, jwt
+
     def _fetch_from_angelone(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Fetches authentic real-time live option chain quotes directly from Angel One SmartAPI."""
         api_key = os.environ.get("ANGEL_API_KEY")
@@ -86,17 +174,14 @@ class NSEOptionChainProvider:
             return None
 
         try:
-            sc = SmartConnect(api_key=api_key)
-            sc.setAccessToken(jwt)
-            if feed:
-                sc.setFeedToken(feed)
+            sc = self._build_smart_client(api_key, jwt, feed)
 
             is_sensex = "SENSEX" in symbol.upper() or "BSESN" in symbol.upper()
             spot_token = "99919000" if is_sensex else ("99926000" if symbol == "NIFTY" else "99926009")
             spot_name = "SENSEX" if is_sensex else ("Nifty 50" if symbol == "NIFTY" else "Nifty Bank")
             spot_exch = "BSE" if is_sensex else "NSE"
             scrip_exch = "BFO" if is_sensex else "NFO"
-            spot_res = ANGEL_RATE_LIMITER.call(sc.ltpData, spot_exch, spot_name, spot_token)
+            spot_res, sc, jwt = self._call_smartapi_with_token_retry(api_key, sc, jwt, "ltpData", spot_exch, spot_name, spot_token)
             if not spot_res or not spot_res.get("status") or not spot_res.get("data"):
                 return None
             
@@ -109,7 +194,9 @@ class NSEOptionChainProvider:
             strikes = [atm + (i * step) for i in range(-3, 4)]
 
             if symbol not in self._angel_scrip_cache:
-                s_res = ANGEL_RATE_LIMITER.call(sc.searchScrip, scrip_exch, "SENSEX" if is_sensex else symbol)
+                s_res, sc, jwt = self._call_smartapi_with_token_retry(
+                    api_key, sc, jwt, "searchScrip", scrip_exch, "SENSEX" if is_sensex else symbol
+                )
                 if s_res and s_res.get("status") and s_res.get("data"):
                     self._angel_scrip_cache[symbol] = s_res["data"]
             
@@ -212,7 +299,9 @@ class NSEOptionChainProvider:
             market_data_fetched = False
             try:
                 # Angel One getMarketData accepts up to 50 tokens in exchangeTokens dict
-                quote_res = ANGEL_RATE_LIMITER.call(sc.getMarketData, "FULL", {scrip_exch: token_list})
+                quote_res, sc, jwt = self._call_smartapi_with_token_retry(
+                    api_key, sc, jwt, "getMarketData", "FULL", {scrip_exch: token_list}
+                )
                 if quote_res and quote_res.get("status") and quote_res.get("data"):
                     fetched_items = quote_res["data"].get("fetched", [])
                     for q in fetched_items:

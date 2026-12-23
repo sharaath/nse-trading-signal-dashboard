@@ -1,4 +1,6 @@
 import os
+os.environ["DISABLE_API_WEBSOCKET"] = "true"
+os.environ["WEBSOCKET_OWNER"] = "bot"
 import logging
 from dotenv import load_dotenv
 load_dotenv()
@@ -173,7 +175,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         # Load risk thresholds
         max_loss = 5000.0
-        max_trades = 5
+        max_trades = 50
         set_loss = db.query(SystemSettings).filter(SystemSettings.key == "max_daily_loss").first()
         if set_loss:
             max_loss = float(set_loss.value)

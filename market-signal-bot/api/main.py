@@ -1,5 +1,6 @@
 import os
 os.environ["DISABLE_API_WEBSOCKET"] = "true"
+os.environ["WEBSOCKET_OWNER"] = "api"
 import asyncio
 import numpy as np
 from fastapi import FastAPI, Depends, HTTPException, Query
@@ -1039,6 +1040,18 @@ def health(db: Session = Depends(get_db)):
         websocket_status = "CONNECTED" if system_mode == "SIMULATION" else "DISCONNECTED"
         connection_status = "CONNECTED"
 
+    # Read worker WebSocket & supervisor telemetry persisted in system_settings
+    import json
+    worker_ws_status = {}
+    try:
+        ws_row = db.query(SystemSettings).filter(SystemSettings.key == "worker_ws_status").first()
+        if ws_row and ws_row.value:
+            parsed = json.loads(ws_row.value)
+            if isinstance(parsed, dict):
+                worker_ws_status = parsed
+    except Exception:
+        worker_ws_status = {}
+
     return {
         "api": "HEALTHY",
         "database": db_status,
@@ -1055,14 +1068,24 @@ def health(db: Session = Depends(get_db)):
         "real_orders_enabled": real_orders_enabled,
         "markets": markets_status,
         "trading_eligibility": overall_eligible,
-        
+
         # New health fields
         "provider": provider_name_resolved,
         "data_age": f"{data_age:.1f} sec",
         "latency": f"{latency_ms:.1f}ms",
         "options": options_status,
         "trading_eligible": overall_eligible and (not is_realtime or (connected and websocket)),
-        "system_mode": system_mode
+        "system_mode": system_mode,
+
+        # WebSocket owner / supervisor observability
+        "pid": worker_ws_status.get("pid"),
+        "api_pid": os.getpid(),
+        "websocket_instance_count": int(worker_ws_status.get("websocket_instance_count", 0) or 0),
+        "supervisor_state": worker_ws_status.get("supervisor_state", "UNKNOWN"),
+        "last_connect_time": worker_ws_status.get("last_connect_time"),
+        "reconnect_attempts": int(worker_ws_status.get("reconnect_attempts", 0) or 0),
+        "cooldown_until": worker_ws_status.get("cooldown_until"),
+        "late_job_count_today": int(worker_ws_status.get("late_job_count_today", 0) or 0),
     }
 
 def _is_trade_excluded(t: PaperTrade, include_simulated: bool = False, strategy_version: Optional[str] = None) -> bool:

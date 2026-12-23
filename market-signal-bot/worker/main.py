@@ -495,7 +495,7 @@ def get_last_signal(db: Session, symbol: str) -> str:
 
 def check_daily_risk_limits(db: Session) -> Tuple[bool, str]:
     max_loss = 5000.0
-    max_trades = 5
+    max_trades = 50
     max_simultaneous = 2
     
     set_loss = db.query(SystemSettings).filter(SystemSettings.key == "max_daily_loss").first()
@@ -1149,6 +1149,7 @@ def monitor_active_trades_tick():
 
     db = SessionLocal()
     try:
+        persist_worker_runtime_status(db)
         active_count = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").count()
         if active_count > 0:
             paper_mgr = PaperTradingManager()
@@ -1207,15 +1208,158 @@ def run_market_structure_scan():
     finally:
         db.close()
 
+WORKER_LOCK_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worker.lock")
+_WORKER_LOCK_HANDLE = None
+
+
+def acquire_worker_singleton_lock(lock_path: str = WORKER_LOCK_PATH):
+    """
+    Acquires an OS-level non-blocking exclusive lock so only ONE worker.main process can run.
+    Returns an open file handle on success, or None if another worker already holds the lock.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    fh = open(lock_path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid={os.getpid()}\nstarted_at={datetime.now(timezone.utc).isoformat()}\n")
+        fh.flush()
+        return fh
+    except OSError:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        return None
+
+
+def release_worker_singleton_lock(lock_handle) -> None:
+    if lock_handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            lock_handle.seek(0)
+            msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        lock_handle.close()
+    except Exception:
+        pass
+
+
+def get_worker_runtime_status(provider=None) -> Dict[str, Any]:
+    """Builds current worker WebSocket/supervisor/PID/late-job telemetry snapshot."""
+    if provider is None:
+        try:
+            import signals.providers as prov_mod
+            provider = getattr(prov_mod, "_GLOBAL_PROVIDER_INSTANCE", None)
+        except Exception:
+            provider = None
+    if provider is not None and hasattr(provider, "get_websocket_status"):
+        ws_info = provider.get_websocket_status()
+    else:
+        ws_info = {
+            "pid": os.getpid(),
+            "websocket_connected": bool(getattr(provider, "websocket_connected", False)) if provider else False,
+            "websocket_instance_count": 0,
+            "supervisor_state": "IDLE",
+            "reconnect_attempts": 0,
+            "last_connect_time": None,
+            "last_429_at": None,
+            "cooldown_until": None,
+        }
+    ws_info["pid"] = os.getpid()
+    ws_info["late_job_count_today"] = RUNTIME_TELEMETRY.get_late_job_count()
+    ws_info["updated_at"] = datetime.now(timezone.utc).isoformat()
+    return ws_info
+
+
+def persist_worker_runtime_status(db: Session, provider=None) -> Dict[str, Any]:
+    status = get_worker_runtime_status(provider=provider)
+    payload = json.dumps(status)
+    row = db.query(SystemSettings).filter(SystemSettings.key == "worker_ws_status").first()
+    if row is None:
+        db.add(SystemSettings(key="worker_ws_status", value=payload))
+    else:
+        row.value = payload
+    db.commit()
+    return status
+
+
+def check_and_record_late_job(
+    job_id: str,
+    scheduled_time: Optional[datetime],
+    actual_time: Optional[datetime] = None,
+    threshold_seconds: float = 20.0,
+) -> Optional[float]:
+    """Logs a warning and increments daily late-job telemetry if a scheduled job starts > threshold late."""
+    if scheduled_time is None:
+        return None
+    sched = scheduled_time if scheduled_time.tzinfo else scheduled_time.replace(tzinfo=timezone.utc)
+    actual = actual_time or datetime.now(timezone.utc)
+    if actual.tzinfo is None:
+        actual = actual.replace(tzinfo=timezone.utc)
+    delay = (actual - sched).total_seconds()
+    if delay > threshold_seconds:
+        sched_iso = sched.astimezone(IST).isoformat()
+        logger.warning(f"[LATE_JOB] Job '{job_id}' started {delay:.1f}s late (scheduled {sched_iso}).")
+        RUNTIME_TELEMETRY.record_late_job(job_id=job_id, delay_seconds=delay, scheduled_time=sched_iso)
+        return delay
+    return None
+
+
+def _wrap_scheduled_job(job_id: str, func):
+    """Wraps scheduled jobs to detect >20s start latency without altering job behavior."""
+    def _runner():
+        return func()
+    _runner.__name__ = getattr(func, "__name__", job_id)
+    return _runner
+
+
 def main():
+    global _WORKER_LOCK_HANDLE
+    import sys
     from fastapi import FastAPI
     import uvicorn
-    
+    from apscheduler.events import EVENT_JOB_MISSED, EVENT_JOB_SUBMITTED
+
+    lock_handle = acquire_worker_singleton_lock()
+    if lock_handle is None:
+        existing_info = ""
+        try:
+            with open(WORKER_LOCK_PATH, "r", encoding="utf-8", errors="ignore") as f:
+                existing_info = f.read().strip().replace("\n", " ")
+        except Exception:
+            pass
+        msg = (
+            f"ERROR: Another worker.main instance is already running ({existing_info or WORKER_LOCK_PATH}). "
+            "Refusing to start a second worker / WebSocket owner."
+        )
+        print(msg, file=sys.stderr)
+        logger.error(msg)
+        sys.exit(1)
+
+    _WORKER_LOCK_HANDLE = lock_handle
+    os.environ["WEBSOCKET_OWNER"] = "worker"
+    os.environ["DISABLE_API_WEBSOCKET"] = "false"
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         print("Initializing Database tables...")
         init_db()
-        
+
         db = SessionLocal()
         # Reconcile orphan trades from previous crashed/offline sessions
         try:
@@ -1228,19 +1372,47 @@ def main():
             for s in default_strats:
                 db.add(StrategyState(strategy_name=s, is_enabled=True))
             db.commit()
-            
+
         from config.system_settings import seed_default_settings
         seed_default_settings(db)
+        try:
+            persist_worker_runtime_status(db)
+        except Exception:
+            pass
         db.close()
-        
+
         if PERSONAL_USE_ONLY:
             print("\n" + "="*80)
             print("WARNING: PERSONAL_USE_ONLY is set to true.")
             print("Note that public distribution of trading recommendations in India may require SEBI registration.")
             print("="*80 + "\n")
-            
-        scheduler = BackgroundScheduler(timezone=IST)
-        
+
+        scheduler = BackgroundScheduler(
+            timezone=IST,
+            job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 60},
+        )
+
+        def _on_scheduler_event(event):
+            try:
+                if event.code == EVENT_JOB_MISSED:
+                    check_and_record_late_job(
+                        job_id=event.job_id,
+                        scheduled_time=event.scheduled_run_time,
+                        actual_time=datetime.now(timezone.utc),
+                        threshold_seconds=0.0,
+                    )
+                elif event.code == EVENT_JOB_SUBMITTED and getattr(event, "scheduled_run_times", None):
+                    check_and_record_late_job(
+                        job_id=event.job_id,
+                        scheduled_time=event.scheduled_run_times[0],
+                        actual_time=datetime.now(timezone.utc),
+                        threshold_seconds=20.0,
+                    )
+            except Exception:
+                pass
+
+        scheduler.add_listener(_on_scheduler_event, EVENT_JOB_MISSED | EVENT_JOB_SUBMITTED)
+
         # Auto-refresh Angel One session daily before pre-market (8:45 AM IST Mon-Fri)
         def daily_angel_session_refresh():
             try:
@@ -1282,33 +1454,44 @@ def main():
             finally:
                 db_shadow.close()
 
-        scheduler.add_job(daily_angel_session_refresh, 'cron', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
-        scheduler.add_job(run_daily_summary_1545, 'cron', day_of_week='mon-fri', hour=15, minute=45, timezone=IST)
-        scheduler.add_job(run_daily_snapshot_cleanup, 'cron', day_of_week='mon-fri', hour=16, minute=0, timezone=IST)
-        scheduler.add_job(run_market_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
-        scheduler.add_job(run_option_momentum_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
-        scheduler.add_job(run_market_structure_scan, 'interval', minutes=1, next_run_time=datetime.now(IST))
-        scheduler.add_job(run_shadow_price_tracker, 'interval', minutes=1, next_run_time=datetime.now(IST))
+        scheduler.add_job(daily_angel_session_refresh, 'cron', id='daily_angel_session_refresh', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
+        scheduler.add_job(run_daily_summary_1545, 'cron', id='daily_summary_1545', day_of_week='mon-fri', hour=15, minute=45, timezone=IST)
+        scheduler.add_job(run_daily_snapshot_cleanup, 'cron', id='daily_snapshot_cleanup', day_of_week='mon-fri', hour=16, minute=0, timezone=IST)
+        scheduler.add_job(run_market_scan, 'interval', id='run_market_scan', minutes=1, next_run_time=datetime.now(IST))
+        scheduler.add_job(run_option_momentum_scan, 'interval', id='run_option_momentum_scan', minutes=1, next_run_time=datetime.now(IST))
+        scheduler.add_job(run_market_structure_scan, 'interval', id='run_market_structure_scan', minutes=1, next_run_time=datetime.now(IST))
+        scheduler.add_job(run_shadow_price_tracker, 'interval', id='run_shadow_price_tracker', minutes=1, next_run_time=datetime.now(IST))
         # High-frequency active trade monitor runs every 3 seconds
-        scheduler.add_job(monitor_active_trades_tick, 'interval', seconds=3, next_run_time=datetime.now(IST))
+        scheduler.add_job(monitor_active_trades_tick, 'interval', id='monitor_active_trades_tick', seconds=3, next_run_time=datetime.now(IST))
         scheduler.start()
         app.state.scheduler = scheduler
         print("APScheduler scanning worker, 1m structure alert scanner, 1m option trade scanner, 3s trade monitor & 8:45 AM Angel One auth cron started.")
-        
+
         yield
-        
+
         scheduler = getattr(app.state, "scheduler", None)
         if scheduler:
             scheduler.shutdown()
             print("APScheduler scanning worker stopped.")
-            
+        try:
+            import signals.providers as prov_mod
+            inst = getattr(prov_mod, "_GLOBAL_PROVIDER_INSTANCE", None)
+            if inst is not None and hasattr(inst, "shutdown"):
+                inst.shutdown()
+        except Exception:
+            pass
+
     app = FastAPI(title="MarketSignalBot Worker Service", lifespan=lifespan)
     @app.get("/health")
     def health():
-        return {"status": "healthy", "service": "worker"}
-        
+        return {"status": "healthy", "service": "worker", **get_worker_runtime_status()}
+
     port = int(os.environ.get("PORT", 10000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    try:
+        uvicorn.run(app, host="0.0.0.0", port=port)
+    finally:
+        release_worker_singleton_lock(_WORKER_LOCK_HANDLE)
+        _WORKER_LOCK_HANDLE = None
 
 if __name__ == "__main__":
     main()

@@ -235,11 +235,25 @@ def test_angelone_reconnect_supervisor():
         
         with patch.object(provider, "refresh_session", return_value=True) as mock_refresh, \
              patch.object(provider, "_init_live_websocket") as mock_init_ws:
+            # Ordinary disconnect must reconnect WITHOUT re-logging in
             provider._schedule_reconnect()
-            time.sleep(0.08)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not mock_init_ws.called:
+                time.sleep(0.01)
+            assert mock_init_ws.called
+            assert mock_refresh.called is False
+            assert provider.reconnect_attempts >= 1
+
+            # Real auth error (401 / Invalid Token) MUST trigger session refresh before reconnect
+            mock_init_ws.reset_mock()
+            provider.websocket_connected = False
+            provider._signal_reconnect(reason="on_error", error_text="401 Invalid Token (AG8001)")
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not mock_init_ws.called:
+                time.sleep(0.01)
             assert mock_refresh.called
             assert mock_init_ws.called
-            assert provider.reconnect_attempts >= 1
+            provider.shutdown()
 
 def test_smart_ws_on_close_callback_signature_compatibility():
     """Verify SmartWebSocketV2._on_close callback handles 4 arguments (wsapp, close_status, close_msg) without TypeError."""

@@ -22,6 +22,7 @@ class RuntimeTelemetry:
         self._errors_by_date: Dict[str, List[Dict[str, Any]]] = {}
         self._ws_events: List[Dict[str, Any]] = []
         self._outages_by_date: Dict[str, List[Dict[str, Any]]] = {}
+        self._late_jobs_by_date: Dict[str, List[Dict[str, Any]]] = {}
         self._active_outage_start_utc: Optional[datetime] = None
         self._active_outage_alerted: bool = False
 
@@ -154,11 +155,41 @@ class RuntimeTelemetry:
                 "events": closed,
             }
 
+    def record_late_job(
+        self,
+        job_id: str,
+        delay_seconds: float,
+        scheduled_time: Optional[str] = None,
+        date_ist: Optional[str] = None,
+    ):
+        key = date_ist or self._today_ist_str()
+        with self._lock:
+            bucket = self._late_jobs_by_date.setdefault(key, [])
+            bucket.append({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "job_id": str(job_id),
+                "delay_seconds": round(float(delay_seconds), 2),
+                "scheduled_time": scheduled_time,
+            })
+            if len(bucket) > 500:
+                del bucket[:-500]
+
+    def get_late_job_count(self, date_ist: Optional[str] = None) -> int:
+        key = date_ist or self._today_ist_str()
+        with self._lock:
+            return len(self._late_jobs_by_date.get(key, []))
+
+    def get_late_jobs(self, date_ist: Optional[str] = None) -> List[Dict[str, Any]]:
+        key = date_ist or self._today_ist_str()
+        with self._lock:
+            return list(self._late_jobs_by_date.get(key, []))
+
     def reset(self):
         with self._lock:
             self._errors_by_date.clear()
             self._ws_events.clear()
             self._outages_by_date.clear()
+            self._late_jobs_by_date.clear()
             self._active_outage_start_utc = None
             self._active_outage_alerted = False
 

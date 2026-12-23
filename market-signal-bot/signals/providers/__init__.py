@@ -8,22 +8,41 @@ from signals.providers.realtime_provider import RealTimeMarketDataProvider
 _GLOBAL_PROVIDER_INSTANCE: Optional[MarketDataProvider] = None
 _GLOBAL_PROVIDER_CONFIG: Optional[str] = None
 
-def get_data_provider(force_new: bool = False) -> MarketDataProvider:
-    """Factory method to load the active provider via environment configuration."""
-    global _GLOBAL_PROVIDER_INSTANCE, _GLOBAL_PROVIDER_CONFIG
+def _resolve_canonical_provider_type() -> str:
     provider_type = os.environ.get("MARKET_DATA_PROVIDER", "yfinance").lower()
-    
     if provider_type not in ["yfinance", "mock", "realtime", "angelone", "angel", "smartapi"]:
         old_val = os.environ.get("DATA_PROVIDER", "yfinance").lower()
         if old_val in ["mock", "realtime", "broker", "licensed", "angelone", "angel", "smartapi"]:
             provider_type = old_val
-
-    # Normalize name
-    canonical_type = "angelone" if provider_type in ["angelone", "angel", "smartapi"] else (
+    return "angelone" if provider_type in ["angelone", "angel", "smartapi"] else (
         "realtime" if provider_type in ["realtime", "broker", "licensed"] else provider_type
     )
 
-    cache_key = f"{canonical_type}_{os.environ.get('ANGEL_API_KEY')}_{os.environ.get('ANGEL_JWT_TOKEN')}_{os.environ.get('FYERS_ACCESS_TOKEN')}_{os.environ.get('SYSTEM_MODE')}"
+
+def _build_cache_key(canonical_type: str) -> str:
+    return (
+        f"{canonical_type}_{os.environ.get('ANGEL_API_KEY')}_"
+        f"{os.environ.get('ANGEL_JWT_TOKEN')}_{os.environ.get('FYERS_ACCESS_TOKEN')}_"
+        f"{os.environ.get('SYSTEM_MODE')}"
+    )
+
+
+def sync_provider_cache_key(instance: Optional[MarketDataProvider] = None) -> None:
+    """Keeps the global provider cache key aligned after in-place Angel One token refreshes."""
+    global _GLOBAL_PROVIDER_CONFIG
+    if _GLOBAL_PROVIDER_INSTANCE is None:
+        return
+    if instance is not None and _GLOBAL_PROVIDER_INSTANCE is not instance:
+        return
+    canonical_type = _resolve_canonical_provider_type()
+    _GLOBAL_PROVIDER_CONFIG = _build_cache_key(canonical_type)
+
+
+def get_data_provider(force_new: bool = False) -> MarketDataProvider:
+    """Factory method to load the active provider via environment configuration."""
+    global _GLOBAL_PROVIDER_INSTANCE, _GLOBAL_PROVIDER_CONFIG
+    canonical_type = _resolve_canonical_provider_type()
+    cache_key = _build_cache_key(canonical_type)
 
     if not force_new and _GLOBAL_PROVIDER_INSTANCE is not None and _GLOBAL_PROVIDER_CONFIG == cache_key:
         return _GLOBAL_PROVIDER_INSTANCE

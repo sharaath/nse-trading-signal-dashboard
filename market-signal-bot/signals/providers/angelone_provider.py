@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import inspect
 import threading
@@ -60,10 +61,11 @@ class AngelOneMarketDataProvider(MarketDataProvider):
     _active_instance = None
 
     def __init__(self):
-        # Guarantee only one live Angel One provider WebSocket connection exists across the process
-        if AngelOneMarketDataProvider._active_instance is not None and AngelOneMarketDataProvider._active_instance != self:
+        # Guarantee only one live Angel One provider WebSocket & supervisor exists across the process
+        prev = AngelOneMarketDataProvider._active_instance
+        if prev is not None and prev is not self:
             try:
-                AngelOneMarketDataProvider._active_instance._close_existing_socket()
+                prev.shutdown()
             except Exception as e:
                 logger.debug(f"Error cleaning up previous AngelOneMarketDataProvider instance: {e}")
         AngelOneMarketDataProvider._active_instance = self
@@ -85,13 +87,28 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         self.reconnect_attempts = 0
         self._reconnecting = False
         self._pending_reconnect = False
+        self._pending_429 = False
+        self._pending_auth_error = False
+        self._last_disconnect_reason = ""
         self._reconnect_lock = threading.Lock()
+        self._reconnect_event = threading.Event()
         self._stop_reconnect = threading.Event()
+        self._supervisor_thread: Optional[threading.Thread] = None
+        self.supervisor_state: str = "IDLE"
+        self.last_connect_time: Optional[str] = None
+        self.last_429_at: Optional[str] = None
+        self.cooldown_until: Optional[str] = None
+        self._ws_count_lock = threading.Lock()
+        self.websocket_instance_count: int = 0
         self._ws_thread = None
         self._ws_generation = 0
         self.max_reconnect_delay = 30
         self.base_reconnect_delay = 2
         self.settle_reconnect_delay = 1.5
+        self.ws_429_cooldown_seconds = 120.0
+        self.min_session_refresh_interval = 600.0  # At most once per 10 minutes
+        self._refresh_lock = threading.Lock()
+        self._last_refresh_attempt_mono: Optional[float] = None
         self._candle_cache: Dict[tuple, tuple] = {}
         self._candle_cache_lock = threading.Lock()
         self.ws_event_log: List[Dict[str, Any]] = []
@@ -121,54 +138,160 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             return False
         return SmartConnect is not None
 
-    def refresh_session(self) -> bool:
-        """Refreshes the Angel One session using TOTP and automatically updates .env."""
+    @staticmethod
+    def _is_jwt_expired(token: Optional[str]) -> bool:
+        """Returns True only for a well-formed 3-part JWT whose exp claim is in the past."""
+        if not token:
+            return False
+        raw = str(token).replace("Bearer ", "").strip()
+        parts = raw.split(".")
+        if len(parts) != 3:
+            return False
         try:
-            if not self.pin or not self.totp_key or not self.client_code or not SmartConnect:
-                return False
-            import pyotp
-            import time, urllib.request, email.utils
-            timestamp = int(time.time())
+            import base64
+            payload_b64 = parts[1] + ("=" * (-len(parts[1]) % 4))
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+            exp = payload.get("exp")
+            return bool(exp is not None and float(exp) <= time.time())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_invalid_token_response(res: Any) -> bool:
+        if not isinstance(res, dict):
+            return False
+        err_code = str(res.get("errorCode") or res.get("errorcode") or "").upper()
+        msg = str(res.get("message") or "").lower()
+        return err_code in ("AG8001", "AG8002", "AG8003") or "invalid token" in msg
+
+    @staticmethod
+    def _should_open_websocket() -> bool:
+        """Only worker.main may open a live Angel One SmartWebSocketV2."""
+        if os.environ.get("DISABLE_API_WEBSOCKET", "false").lower() == "true":
+            return False
+        return os.environ.get("WEBSOCKET_OWNER", "").strip().lower() == "worker"
+
+    @staticmethod
+    def _is_429_error(text: str) -> bool:
+        low = str(text or "").lower()
+        return ("429" in low) or ("connection limit exceeded" in low)
+
+    @staticmethod
+    def _is_auth_error(text: str) -> bool:
+        low = str(text or "").lower()
+        return any(tok in low for tok in ("401", "invalid token", "ag8001", "ag8002", "ag8003", "unauthorized"))
+
+    def shutdown(self) -> None:
+        """Stops the reconnect supervisor and closes any active socket cleanly."""
+        self._stop_reconnect.set()
+        self._reconnect_event.set()
+        with self._reconnect_lock:
+            self._pending_reconnect = False
+            self._reconnecting = False
+            sup = self._supervisor_thread
+        if sup is not None and sup.is_alive() and sup is not threading.current_thread():
             try:
-                req = urllib.request.Request("https://www.google.com", method="HEAD")
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    d_str = resp.headers.get("Date")
-                    if d_str:
-                        timestamp = int(email.utils.parsedate_to_datetime(d_str).timestamp())
+                sup.join(timeout=3.0)
             except Exception:
                 pass
-            totp = pyotp.TOTP(self.totp_key).at(timestamp)
-            if not self.smart_client:
-                self.smart_client = SmartConnect(api_key=self.api_key)
-            data = ANGEL_RATE_LIMITER.call(self.smart_client.generateSession, self.client_code, self.pin, totp)
-            if data and data.get("status"):
-                self.jwt_token = data["data"]["jwtToken"]
-                self.feed_token = data["data"]["feedToken"]
-                clean_jwt = self.jwt_token.replace("Bearer ", "").strip()
-                self.smart_client.setAccessToken(clean_jwt)
-                self.smart_client.setFeedToken(self.feed_token)
-                try:
-                    from scripts.angel_auto_login import update_env_file, ENV_PATH
-                    update_env_file(ENV_PATH, self.jwt_token, self.feed_token)
-                except Exception as ex:
-                    logger.debug(f"Could not persist refreshed tokens to .env: {ex}")
-                logger.info("Angel One session refreshed successfully via TOTP and persisted.")
-                return True
-            else:
-                logger.error(f"Angel One session refresh failed: {data}")
-                return False
-        except Exception as e:
-            logger.error(f"Failed to auto-refresh Angel One session: {e}")
+        self._close_existing_socket()
+        self.websocket_connected = False
+        self.supervisor_state = "STOPPED"
+
+    def get_websocket_status(self) -> Dict[str, Any]:
+        with self._ws_count_lock:
+            inst_count = self.websocket_instance_count
+        return {
+            "pid": os.getpid(),
+            "websocket_connected": bool(self.websocket_connected),
+            "websocket_instance_count": int(inst_count),
+            "supervisor_state": self.supervisor_state,
+            "reconnect_attempts": int(self.reconnect_attempts),
+            "last_connect_time": self.last_connect_time,
+            "last_429_at": self.last_429_at,
+            "cooldown_until": self.cooldown_until,
+        }
+
+    def refresh_session(self, force: bool = False, reason: str = "auth_error") -> bool:
+        """
+        Refreshes the Angel One session using TOTP, updates os.environ, and persists to .env.
+        Throttled to at most once per `min_session_refresh_interval` (default 10 minutes)
+        unless `force=True` (e.g. startup or scheduled daily 08:45 login).
+        """
+        if not self.pin or not self.totp_key or not self.client_code or not SmartConnect:
             return False
+
+        with self._refresh_lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and self._last_refresh_attempt_mono is not None
+                and (now_mono - self._last_refresh_attempt_mono) < self.min_session_refresh_interval
+            ):
+                remaining = self.min_session_refresh_interval - (now_mono - self._last_refresh_attempt_mono)
+                logger.info(
+                    f"Skipping Angel One session refresh (reason={reason}): throttled, "
+                    f"next refresh allowed in {remaining:.0f}s."
+                )
+                return False
+            self._last_refresh_attempt_mono = now_mono
+
+            try:
+                import pyotp
+                import urllib.request, email.utils
+                timestamp = int(time.time())
+                try:
+                    req = urllib.request.Request("https://www.google.com", method="HEAD")
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        d_str = resp.headers.get("Date")
+                        if d_str:
+                            timestamp = int(email.utils.parsedate_to_datetime(d_str).timestamp())
+                except Exception:
+                    pass
+                totp = pyotp.TOTP(self.totp_key).at(timestamp)
+                if not self.smart_client:
+                    self.smart_client = SmartConnect(api_key=self.api_key)
+                data = ANGEL_RATE_LIMITER.call(self.smart_client.generateSession, self.client_code, self.pin, totp)
+                if data and data.get("status"):
+                    new_jwt = data["data"]["jwtToken"]
+                    new_feed = data["data"]["feedToken"]
+                    tokens_changed = (new_jwt != self.jwt_token) or (new_feed != self.feed_token)
+                    self.jwt_token = new_jwt
+                    self.feed_token = new_feed
+                    os.environ["ANGEL_JWT_TOKEN"] = self.jwt_token
+                    if self.feed_token:
+                        os.environ["ANGEL_FEED_TOKEN"] = self.feed_token
+                    try:
+                        from signals.providers import sync_provider_cache_key
+                        sync_provider_cache_key(self)
+                    except Exception as ex:
+                        logger.debug(f"Could not sync provider cache key after token refresh: {ex}")
+                    clean_jwt = self.jwt_token.replace("Bearer ", "").strip()
+                    self.smart_client.setAccessToken(clean_jwt)
+                    self.smart_client.setFeedToken(self.feed_token)
+                    if tokens_changed:
+                        try:
+                            from scripts.angel_auto_login import update_env_file, ENV_PATH
+                            update_env_file(ENV_PATH, self.jwt_token, self.feed_token)
+                        except Exception as ex:
+                            logger.debug(f"Could not persist refreshed tokens to .env: {ex}")
+                    logger.info(f"Angel One session refreshed successfully via TOTP (reason={reason}, changed={tokens_changed}).")
+                    return True
+                else:
+                    logger.error(f"Angel One session refresh failed: {data}")
+                    return False
+            except Exception as e:
+                logger.error(f"Failed to auto-refresh Angel One session: {e}")
+                return False
 
     def _init_live_angel(self):
         """Initializes live SmartConnect and SmartWebSocketV2 with automatic refresh."""
         try:
             self.smart_client = SmartConnect(api_key=self.api_key)
 
-            # Check if token is missing or if we need to auto-authenticate
-            if (not self.jwt_token or len(self.jwt_token) < 20) and self.pin and self.totp_key:
-                self.refresh_session()
+            # Check if token is missing or expired (JWT exp in the past)
+            if (not self.jwt_token or len(self.jwt_token) < 20 or self._is_jwt_expired(self.jwt_token)) and self.pin and self.totp_key:
+                self.refresh_session(force=True, reason="startup_missing_or_expired")
 
             clean_jwt = self.jwt_token.replace("Bearer ", "").strip() if self.jwt_token else ""
             if clean_jwt:
@@ -183,15 +306,24 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     if hasattr(self.smart_client, 'refreshToken') and self.smart_client.refreshToken
                     else None
                 )
+                if self._is_invalid_token_response(profile) and self.pin and self.totp_key:
+                    logger.info("Existing Angel One token rejected by getProfile (AG8001). Performing auto-refresh...")
+                    if self.refresh_session(reason="startup_profile_ag8001"):
+                        clean_jwt = self.jwt_token.replace("Bearer ", "").strip()
             except Exception:
                 if self.pin and self.totp_key:
                     logger.info("Existing Angel One token appears expired. Performing auto-refresh...")
-                    if self.refresh_session():
+                    if self.refresh_session(reason="startup_profile_error"):
                         clean_jwt = self.jwt_token.replace("Bearer ", "").strip()
 
-            if os.environ.get("DISABLE_API_WEBSOCKET", "false").lower() == "true":
-                self.websocket_connected = True
-                logger.info("DISABLE_API_WEBSOCKET is set; skipping startup LTP seeding & WebSocket in this process.")
+            if not self._should_open_websocket():
+                self.websocket_connected = False
+                self.supervisor_state = "DISABLED_NON_OWNER"
+                logger.info(
+                    f"WebSocket disabled in this process (WEBSOCKET_OWNER={os.environ.get('WEBSOCKET_OWNER', '')!r}, "
+                    f"DISABLE_API_WEBSOCKET={os.environ.get('DISABLE_API_WEBSOCKET', '')!r}). "
+                    "Only worker.main may open a SmartWebSocketV2."
+                )
                 return
 
             # Seed initial ticks from live broker LTP so cache is populated immediately on startup
@@ -218,11 +350,7 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                 logger.debug(f"Error seeding initial ticks from LTP: {ex}")
 
             if self.feed_token and SmartWebSocketV2:
-                if os.environ.get("DISABLE_API_WEBSOCKET", "false").lower() == "true":
-                    self.websocket_connected = True
-                    logger.info("DISABLE_API_WEBSOCKET is set; skipping WebSocket initialization in this process.")
-                else:
-                    self._init_live_websocket(clean_jwt)
+                self._init_live_websocket(clean_jwt)
             else:
                 self.websocket_connected = True
                 self._start_ws_simulation()
@@ -248,7 +376,7 @@ class AngelOneMarketDataProvider(MarketDataProvider):
 
         if old_thread and old_thread.is_alive() and old_thread != threading.current_thread():
             try:
-                old_thread.join(timeout=2.0)
+                old_thread.join(timeout=5.0)
             except Exception:
                 pass
 
@@ -275,70 +403,151 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         """Exponential backoff capped at max_reconnect_delay."""
         return min(self.base_reconnect_delay * (2 ** max(0, int(attempt_idx))), self.max_reconnect_delay)
 
-    def _schedule_reconnect(self):
-        """Schedules reconnection with exponential backoff in a separate supervisor thread, ensuring only a single supervisor runs."""
+    def _get_429_cooldown_seconds(self) -> float:
+        try:
+            val = get_system_setting_float("ws_429_cooldown_seconds", self.ws_429_cooldown_seconds)
+            return max(0.0, float(val))
+        except Exception:
+            return max(0.0, float(self.ws_429_cooldown_seconds))
+
+    def _ensure_supervisor_started(self) -> None:
+        """Starts the single reconnect supervisor thread if not already alive (caller holds _reconnect_lock)."""
+        if self._supervisor_thread is not None and self._supervisor_thread.is_alive():
+            return
+        if self._stop_reconnect.is_set():
+            return
+        self._supervisor_thread = threading.Thread(
+            target=self._supervisor_loop,
+            name="angelone-ws-supervisor",
+            daemon=True,
+        )
+        self._supervisor_thread.start()
+
+    def _signal_reconnect(self, reason: str = "disconnect", error_text: str = "") -> None:
+        """
+        Signals the single supervisor thread to schedule a reconnect.
+        Callbacks (on_error, on_close, runner-exit) call ONLY this method and never spawn threads directly.
+        """
         with self._reconnect_lock:
             if self._stop_reconnect.is_set():
                 return
-            if self._reconnecting:
-                self._pending_reconnect = True
-                return
-            self._reconnecting = True
-            self._pending_reconnect = False
+            if self._is_429_error(error_text) or self._is_429_error(reason):
+                self._pending_429 = True
+                self.last_429_at = datetime.now(timezone.utc).isoformat()
+            if self._is_auth_error(error_text) or self._is_auth_error(reason):
+                self._pending_auth_error = True
+            self._last_disconnect_reason = reason
+            self._pending_reconnect = True
+            self._reconnect_event.set()
+            self._ensure_supervisor_started()
 
-        def reconnect_worker():
+    def _schedule_reconnect(self):
+        """Backwards-compatible entry point that signals the single supervisor thread."""
+        self._signal_reconnect(reason="schedule_reconnect")
+
+    def _supervisor_loop(self):
+        """Single long-lived reconnect supervisor thread with one lock and one attempt counter."""
+        while not self._stop_reconnect.is_set():
+            triggered = self._reconnect_event.wait(timeout=0.5)
+            if self._stop_reconnect.is_set():
+                break
+            if not triggered:
+                continue
+
+            with self._reconnect_lock:
+                self._reconnect_event.clear()
+                if not self._pending_reconnect or self._stop_reconnect.is_set():
+                    continue
+                if self._reconnecting:
+                    continue
+                self._reconnecting = True
+                self._pending_reconnect = False
+                is_429 = self._pending_429
+                is_auth_error = self._pending_auth_error
+                reason = self._last_disconnect_reason
+                self._pending_429 = False
+                self._pending_auth_error = False
+
             try:
-                delay = self.compute_reconnect_delay(self.reconnect_attempts)
+                attempt_idx = self.reconnect_attempts
                 self.reconnect_attempts += 1
-                self._record_ws_event(
-                    "RECONNECT_ATTEMPT",
-                    f"Attempt #{self.reconnect_attempts} scheduled in {delay:.2f}s (exponential backoff).",
-                    level="info"
-                )
-                if self._stop_reconnect.wait(delay):
-                    return
 
-                # 1. Clean up previous socket and thread completely to prevent concurrent connections and 429 errors
+                # Always close & join the previous socket BEFORE sleeping or opening a new one
                 self._close_existing_socket()
 
-                # 2. Settle period to allow broker-side connection slot to release and avoid 429
-                if self._stop_reconnect.wait(self.settle_reconnect_delay):
-                    return
+                if is_429:
+                    cooldown = self._get_429_cooldown_seconds()
+                    self.supervisor_state = "COOLDOWN_429"
+                    self.cooldown_until = (datetime.now(timezone.utc) + timedelta(seconds=cooldown)).isoformat()
+                    self._record_ws_event(
+                        "429_COOLDOWN",
+                        f"Attempt #{self.reconnect_attempts}: HTTP 429 / Connection Limit Exceeded ({reason}); "
+                        f"pausing socket reconnect for {cooldown:.1f}s.",
+                        level="warning",
+                    )
+                    if self._stop_reconnect.wait(cooldown):
+                        break
+                    self.cooldown_until = None
+                else:
+                    delay = self.compute_reconnect_delay(attempt_idx)
+                    self.supervisor_state = "BACKOFF"
+                    self._record_ws_event(
+                        "RECONNECT_ATTEMPT",
+                        f"Attempt #{self.reconnect_attempts} scheduled in {delay:.2f}s "
+                        f"(reason={reason}, exponential backoff).",
+                        level="info",
+                    )
+                    if self._stop_reconnect.wait(delay):
+                        break
+                    if self.settle_reconnect_delay > 0 and self._stop_reconnect.wait(self.settle_reconnect_delay):
+                        break
 
-                # 3. Session refresh if credentials exist to avoid connecting with expired tokens
-                if self.pin and self.totp_key:
-                    logger.info("Refreshing Angel One session prior to WebSocket reconnect...")
-                    self.refresh_session()
+                # Refresh session ONLY on a real auth error (and throttled to once per 10 minutes inside refresh_session)
+                if is_auth_error and self.pin and self.totp_key:
+                    logger.info("Refreshing Angel One session after WebSocket auth error...")
+                    self.refresh_session(reason=f"ws_auth_error:{reason}")
+
+                # Drain duplicate signals that arrived while closing old socket / sleeping
+                with self._reconnect_lock:
+                    self._pending_reconnect = False
+                    self._pending_429 = False
+                    self._pending_auth_error = False
+                    self._reconnect_event.clear()
 
                 clean_jwt = self.jwt_token.replace("Bearer ", "").strip() if self.jwt_token else ""
-
-                # 4. Launch new connection cleanly
+                self.supervisor_state = "CONNECTING"
                 self._init_live_websocket(clean_jwt)
 
-                # 5. Hold lock for settling period while socket establishes to prevent rapid re-entry
-                for _ in range(10):
+                # Brief non-blocking settle poll on supervisor thread only (never blocks APScheduler)
+                settle_deadline = time.monotonic() + min(5.0, max(0.05, self.max_reconnect_delay * 2.0 + 0.5))
+                while time.monotonic() < settle_deadline:
                     if self.websocket_connected or self._stop_reconnect.is_set():
                         break
-                    time.sleep(0.5)
+                    with self._reconnect_lock:
+                        if self._pending_reconnect:
+                            break
+                    self._stop_reconnect.wait(0.05)
 
                 if self.websocket_connected:
-                    self._record_ws_event("RECONNECTED", f"WebSocket reconnected on attempt #{self.reconnect_attempts}.", level="info")
+                    self.supervisor_state = "CONNECTED"
+                    self._record_ws_event(
+                        "RECONNECTED",
+                        f"WebSocket reconnected on attempt #{self.reconnect_attempts}.",
+                        level="info",
+                    )
                 else:
-                    self._record_ws_event("RECONNECT_PENDING", f"WebSocket not yet open after attempt #{self.reconnect_attempts}.", level="warning")
+                    self.supervisor_state = "BACKOFF"
+                    self._record_ws_event(
+                        "RECONNECT_PENDING",
+                        f"WebSocket not yet open after attempt #{self.reconnect_attempts}.",
+                        level="warning",
+                    )
             except Exception as e:
-                self._record_ws_event("RECONNECT_FAILED", f"Reconnect worker error: {e}", level="error")
+                self.supervisor_state = "BACKOFF"
+                self._record_ws_event("RECONNECT_FAILED", f"Reconnect supervisor error: {e}", level="error")
             finally:
-                retry_now = False
                 with self._reconnect_lock:
                     self._reconnecting = False
-                    if self._pending_reconnect and not self.websocket_connected and not self._stop_reconnect.is_set():
-                        self._pending_reconnect = False
-                        retry_now = True
-                if retry_now:
-                    self._schedule_reconnect()
-
-        reconnect_thread = threading.Thread(target=reconnect_worker, daemon=True)
-        reconnect_thread.start()
 
     def _init_live_websocket(self, auth_token: str = None):
         """Starts background WebSocket streaming for Nifty & Bank Nifty ticks."""
@@ -408,6 +617,8 @@ class AngelOneMarketDataProvider(MarketDataProvider):
                     return
                 was_reconnecting = self.reconnect_attempts > 0
                 self.websocket_connected = True
+                self.last_connect_time = datetime.now(timezone.utc).isoformat()
+                self.supervisor_state = "CONNECTED"
                 self.reconnect_attempts = 0
                 if was_reconnecting:
                     self._record_ws_event("RECONNECTED", "Angel One SmartWebSocketV2 reconnected.", level="info")
@@ -428,19 +639,26 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             def on_close(wsapp, *args, **kwargs):
                 if not _is_active_ws():
                     return
+                close_txt = f"{args} {kwargs}"
                 self.websocket_connected = False
                 self._record_ws_event("DISCONNECTED", f"Angel One SmartWebSocketV2 closed (args={args}).", level="warning")
-                self._schedule_reconnect()
+                self._signal_reconnect(reason="on_close", error_text=close_txt)
 
             def on_error(wsapp, error):
                 if not _is_active_ws():
                     return
                 err_str = f"{wsapp}: {error}" if error else str(wsapp)
                 self._record_ws_event("ERROR", f"Angel One SmartWebSocketV2 error: {err_str}", level="error")
-                if "Max retry attempt reached" in err_str or "Connection closed" in err_str or "closed" in err_str.lower():
+                if (
+                    self._is_429_error(err_str)
+                    or self._is_auth_error(err_str)
+                    or "Max retry attempt reached" in err_str
+                    or "Connection closed" in err_str
+                    or "closed" in err_str.lower()
+                ):
                     self.websocket_connected = False
                     self._record_ws_event("DISCONNECTED", f"SmartWebSocketV2 disconnected on error: {err_str}", level="warning")
-                    self._schedule_reconnect()
+                    self._signal_reconnect(reason="on_error", error_text=err_str)
 
             self.smart_ws = local_ws
             local_ws.on_data = on_data
@@ -449,23 +667,29 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             local_ws.on_error = on_error
 
             def _run_ws_forever():
+                with self._ws_count_lock:
+                    self.websocket_instance_count += 1
+                exit_err = ""
                 try:
                     local_ws.connect()
                 except Exception as ws_ex:
+                    exit_err = str(ws_ex)
                     if _is_active_ws():
                         self._record_ws_event("ERROR", f"SmartWebSocketV2 connect exception: {ws_ex}", level="error")
                 finally:
-                    # Guarantee supervisor re-creates WebSocket if connect() exits (including after max retry attempts)
+                    with self._ws_count_lock:
+                        self.websocket_instance_count = max(0, self.websocket_instance_count - 1)
+                    # Signal the single supervisor (never spawn a new thread directly)
                     if _is_active_ws() and not self._stop_reconnect.is_set():
                         self.websocket_connected = False
                         self._record_ws_event(
                             "DISCONNECTED",
-                            "SmartWebSocketV2 runner exited; supervisor scheduling fresh connection.",
+                            "SmartWebSocketV2 runner exited; signaling supervisor.",
                             level="warning",
                         )
-                        self._schedule_reconnect()
+                        self._signal_reconnect(reason="runner_exit", error_text=exit_err)
 
-            self._ws_thread = threading.Thread(target=_run_ws_forever, daemon=True)
+            self._ws_thread = threading.Thread(target=_run_ws_forever, name=f"angelone-ws-{gen}", daemon=True)
             self._ws_thread.start()
             logger.info("Angel One WebSocket background listener started.")
         except Exception as e:
