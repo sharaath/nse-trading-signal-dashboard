@@ -1100,7 +1100,35 @@ EXCLUDED_AUDIT_FLAGS = (
     "PHANTOM_TRAIL_FILL",
     "TRAIL_STOP_JUMP",
     "FILL_SANITY_FAIL",
+    "SUSPECT_PRE_V35",
 )
+
+LEGACY_ENGINE_LABEL = "pre-fix engine — not comparable"
+POST_FIX_ENGINE_LABEL = "post-fix engine"
+
+
+def _parse_version_tuple(ver: Optional[str]) -> Optional[tuple]:
+    """Parses strategy version strings like 'v3.6' -> (3, 6), 'v3' -> (3, 0), else None."""
+    if not ver:
+        return None
+    s = str(ver).strip().lower().lstrip("v")
+    parts = s.split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+        return (major, minor)
+    except (ValueError, IndexError):
+        return None
+
+
+def is_post_fix_version(ver: Optional[str]) -> bool:
+    """Returns True for v3.6 and later (post-fix engine)."""
+    parsed = _parse_version_tuple(ver)
+    return parsed is not None and parsed >= (3, 6)
+
+
+def engine_version_label(ver: Optional[str]) -> str:
+    return POST_FIX_ENGINE_LABEL if is_post_fix_version(ver) else LEGACY_ENGINE_LABEL
 
 
 def _is_trade_excluded(
@@ -1368,7 +1396,7 @@ def get_analytics_performance(
     strategy_version: Optional[str] = None,
     include_flagged: bool = False,
 ):
-    """Calculates Gross vs Net metrics from Trade Journal logs, separating strategy versions (e.g., v3.1 vs v3.2)."""
+    """Calculates Gross vs Net metrics from Trade Journal logs, with v3.6+ as headline separate from legacy versions."""
     all_closed = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
     trades = [
         t for t in all_closed
@@ -1376,11 +1404,22 @@ def get_analytics_performance(
     ]
     payload = _build_performance_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     if strategy_version is None:
+        post_fix_trades = [t for t in trades if is_post_fix_version(getattr(t, "strategy_version", None))]
+        legacy_trades = [t for t in trades if not is_post_fix_version(getattr(t, "strategy_version", None))]
+        payload["headline_version_scope"] = "v3.6+"
+        payload["headline_engine_label"] = POST_FIX_ENGINE_LABEL
+        payload["headline"] = _build_performance_payload(db, post_fix_trades, include_simulated=include_simulated, strategy_version=None, include_flagged=include_flagged)
+        payload["legacy_label"] = LEGACY_ENGINE_LABEL
+        payload["legacy_pre_fix"] = _build_performance_payload(db, legacy_trades, include_simulated=include_simulated, strategy_version=None, include_flagged=include_flagged)
         by_ver: Dict[str, Any] = {}
         for ver in _distinct_analytics_versions(db, include_simulated=include_simulated, include_flagged=include_flagged):
             ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)]
-            by_ver[ver] = _build_performance_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)
+            vp = _build_performance_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)
+            vp["engine_label"] = engine_version_label(ver)
+            by_ver[ver] = vp
         payload["by_strategy_version"] = by_ver
+    else:
+        payload["engine_label"] = engine_version_label(strategy_version)
     return payload
 
 
@@ -1523,7 +1562,7 @@ def get_analytics_breakdown(
     strategy_version: Optional[str] = None,
     include_flagged: bool = False,
 ):
-    """Provides strategy setup, signal score quality and time-of-day breakdowns, separating strategy versions."""
+    """Provides strategy setup, signal score quality and time-of-day breakdowns, with v3.6+ as headline separate from legacy."""
     all_closed = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
     trades = [
         t for t in all_closed
@@ -1531,11 +1570,21 @@ def get_analytics_breakdown(
     ]
     payload = _build_breakdown_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     if strategy_version is None:
+        post_fix_trades = [t for t in trades if is_post_fix_version(getattr(t, "strategy_version", None))]
+        legacy_trades = [t for t in trades if not is_post_fix_version(getattr(t, "strategy_version", None))]
+        payload["headline_version_scope"] = "v3.6+"
+        payload["headline"] = _build_breakdown_payload(db, post_fix_trades, include_simulated=include_simulated, strategy_version=None, include_flagged=include_flagged)
+        payload["legacy_label"] = LEGACY_ENGINE_LABEL
+        payload["legacy_pre_fix"] = _build_breakdown_payload(db, legacy_trades, include_simulated=include_simulated, strategy_version=None, include_flagged=include_flagged)
         by_ver: Dict[str, Any] = {}
         for ver in _distinct_analytics_versions(db, include_simulated=include_simulated, include_flagged=include_flagged):
             ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)]
-            by_ver[ver] = _build_breakdown_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)
+            vb = _build_breakdown_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)
+            vb["engine_label"] = engine_version_label(ver)
+            by_ver[ver] = vb
         payload["by_strategy_version"] = by_ver
+    else:
+        payload["engine_label"] = engine_version_label(strategy_version)
     return payload
 
 @app.get("/analytics/report")
@@ -1545,46 +1594,61 @@ def get_analytics_report(
     strategy_version: Optional[str] = None,
     include_flagged: bool = False,
 ):
-    """Generates an automated markdown report summarizing paper-trading session metrics."""
+    """Generates an automated markdown report with v3.6+ as headline separate from pre-fix legacy versions."""
     perf = get_analytics_performance(db, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     breakdown = get_analytics_breakdown(db, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
-    
+    headline = perf.get("headline") if strategy_version is None else perf
+    headline_bd = breakdown.get("headline") if strategy_version is None else breakdown
+    heading_scope = "v3.6+ (post-fix engine)" if strategy_version is None else f"{strategy_version} ({engine_version_label(strategy_version)})"
+
     rep = (
         f"# Automated Paper-Trading Validation Report\n"
         f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n\n"
-        f"## Session Overview\n"
-        f"- **Validation Status**: {perf['sample_status']}\n"
-        f"- **Total Signals Scanned**: {perf['total_signals']}\n"
-        f"- **Trades Executed (Paper)**: {perf['total_trades']}\n"
-        f"- **Gross P&L**: ₹{perf['gross_pnl']:.2f}\n"
-        f"- **Total Transaction Costs**: ₹{perf['total_costs']:.2f}\n"
-        f"- **Net P&L**: ₹{perf['net_pnl']:.2f}\n"
-        f"- **Net Win Rate**: {perf['win_rate_net']}%\n"
-        f"- **Net Profit Factor**: {perf['net_profit_factor']:.2f}\n"
-        f"- **Net Expectancy**: ₹{perf['net_expectancy']:.2f}\n"
-        f"- **Max Drawdown (Net)**: ₹{perf['net_max_drawdown']:.2f}\n"
-        f"- **Sharpe Ratio**: {perf['net_sharpe']:.2f}\n\n"
-        f"## Market Segments\n"
+        f"## Headline: {heading_scope}\n"
+        f"- **Validation Status**: {headline['sample_status']}\n"
+        f"- **Total Signals Scanned**: {headline['total_signals']}\n"
+        f"- **Trades Executed (Paper)**: {headline['total_trades']}\n"
+        f"- **Gross P&L**: ₹{headline['gross_pnl']:.2f}\n"
+        f"- **Total Transaction Costs**: ₹{headline['total_costs']:.2f}\n"
+        f"- **Net P&L**: ₹{headline['net_pnl']:.2f}\n"
+        f"- **Net Win Rate**: {headline['win_rate_net']}%\n"
+        f"- **Net Profit Factor**: {headline['net_profit_factor']:.2f}\n"
+        f"- **Net Expectancy**: ₹{headline['net_expectancy']:.2f}\n"
+        f"- **Max Drawdown (Net)**: ₹{headline['net_max_drawdown']:.2f}\n"
+        f"- **Sharpe Ratio**: {headline['net_sharpe']:.2f}\n\n"
+        f"## Market Segments ({heading_scope})\n"
     )
-    for k, v in perf.get("segment_markets", {}).items():
+    for k, v in headline.get("segment_markets", {}).items():
         rep += f"- **{k}**: {v['count']} trades | Win Rate: {v['win_rate_net']}% | Net: ₹{v['net_pnl']:.2f}\n"
-        
-    rep += "\n## Best Setup Breakdowns\n"
-    for k, v in breakdown.get("setups", {}).items():
+
+    rep += f"\n## Best Setup Breakdowns ({heading_scope})\n"
+    for k, v in headline_bd.get("setups", {}).items():
         rep += f"- **{k}**: {v['count']} trades | Win Rate: {v['win_rate']}% | Net: ₹{v['net_pnl']:.2f}\n"
 
-    if breakdown.get("setup_sources"):
+    if headline_bd.get("setup_sources"):
         rep += "\n## Setup Sources\n"
-        for k, v in breakdown.get("setup_sources", {}).items():
+        for k, v in headline_bd.get("setup_sources", {}).items():
             rep += f"- **{k}**: {v['count']} trades | Win Rate: {v['win_rate']}% | Avg R: {v['avg_r']}R | Net: ₹{v['net_pnl']:.2f}\n"
 
-    if perf.get("by_strategy_version"):
-        rep += "\n## By Strategy Version\n"
-        for ver, vperf in perf["by_strategy_version"].items():
-            rep += (
-                f"- **{ver}**: {vperf['total_trades']} closed trades ({vperf['sample_status']}) | "
-                f"Win Rate: {vperf['win_rate_net']}% | Net P&L: ₹{vperf['net_pnl']:.2f}\n"
-            )
+    if strategy_version is None and perf.get("by_strategy_version"):
+        post_items = [(ver, vp) for ver, vp in perf["by_strategy_version"].items() if is_post_fix_version(ver)]
+        legacy_items = [(ver, vp) for ver, vp in perf["by_strategy_version"].items() if not is_post_fix_version(ver)]
+        if post_items:
+            rep += "\n## Post-Fix Versions (v3.6+)\n"
+            for ver, vperf in post_items:
+                rep += (
+                    f"- **{ver}** (post-fix engine): {vperf['total_trades']} closed trades ({vperf['sample_status']}) | "
+                    f"Win Rate: {vperf['win_rate_net']}% | Net P&L: ₹{vperf['net_pnl']:.2f}\n"
+                )
+        if legacy_items or perf.get("legacy_pre_fix", {}).get("total_trades", 0) > 0:
+            leg = perf.get("legacy_pre_fix", {})
+            rep += f"\n## Legacy Versions ({LEGACY_ENGINE_LABEL})\n"
+            rep += f"- **Combined Legacy**: {leg.get('total_trades', 0)} closed trades | Win Rate: {leg.get('win_rate_net', 0.0)}% | Net P&L: ₹{leg.get('net_pnl', 0.0):.2f}\n"
+            for ver, vperf in legacy_items:
+                rep += (
+                    f"- **{ver}** ({LEGACY_ENGINE_LABEL}): {vperf['total_trades']} closed trades ({vperf['sample_status']}) | "
+                    f"Win Rate: {vperf['win_rate_net']}% | Net P&L: ₹{vperf['net_pnl']:.2f}\n"
+                )
 
     return {"status": "success", "report": rep}
 

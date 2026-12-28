@@ -20,9 +20,28 @@ def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+LEGACY_ENGINE_LABEL = "pre-fix engine — not comparable"
+
+
+def _parse_version_tuple(ver: Optional[str]) -> Optional[Tuple[int, int]]:
+    if not ver:
+        return None
+    s = str(ver).strip().lower().lstrip("v")
+    parts = s.split(".")
+    try:
+        return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+    except (ValueError, IndexError):
+        return None
+
+
+def _is_post_fix_version(ver: Optional[str]) -> bool:
+    parsed = _parse_version_tuple(ver)
+    return parsed is not None and parsed >= (3, 6)
+
+
 def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> bool:
     flag = audit_flag or ""
-    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG", "PHANTOM_TRAIL_FILL", "TRAIL_STOP_JUMP", "FILL_SANITY_FAIL")):
+    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG", "PHANTOM_TRAIL_FILL", "TRAIL_STOP_JUMP", "FILL_SANITY_FAIL", "SUSPECT_PRE_V35")):
         return False
     if (data_source or "").lower() in ("simulated", "synthetic", "test", "fallback", "offline"):
         return False
@@ -158,9 +177,26 @@ def build_daily_v3_summary(
         "total_issues": 0,
     }
 
+    # Separate post-fix (v3.6+) headline context from legacy pre-fix versions (v3.5 and earlier)
+    all_db_trades = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
+    post_fix_all_closed = [
+        t for t in all_db_trades
+        if _is_clean_v3_row(t.audit_flag, t.data_source) and _is_post_fix_version(t.strategy_version)
+    ]
+    legacy_all_closed = [
+        t for t in all_db_trades
+        if _is_clean_v3_row(t.audit_flag, t.data_source) and not _is_post_fix_version(t.strategy_version)
+    ]
+    pf_wins = sum(1 for t in post_fix_all_closed if (t.net_pnl or 0.0) > 0)
+    pf_net = round(sum(float(t.net_pnl or 0.0) for t in post_fix_all_closed), 2)
+    leg_wins = sum(1 for t in legacy_all_closed if (t.net_pnl or 0.0) > 0)
+    leg_net = round(sum(float(t.net_pnl or 0.0) for t in legacy_all_closed), 2)
+    engine_label = "post-fix engine" if _is_post_fix_version(strategy_version) else LEGACY_ENGINE_LABEL
+
     metrics = {
         "date_ist": date_str,
         "strategy_version": strategy_version,
+        "engine_label": engine_label,
         "alerts_sent": len(today_alerts),
         "trades": len(executed_trades),
         "closed_trades": len(closed_trades),
@@ -178,11 +214,25 @@ def build_daily_v3_summary(
         "version_pe_trades": version_pe_trades,
         "nifty_open_close_pct": nifty_pct_val,
         "integrity_audit": integrity_audit,
+        "post_fix_cumulative": {
+            "scope": "v3.6+",
+            "closed_trades": len(post_fix_all_closed),
+            "wins": pf_wins,
+            "losses": len(post_fix_all_closed) - pf_wins,
+            "net_pnl": pf_net,
+        },
+        "legacy_pre_fix": {
+            "label": LEGACY_ENGINE_LABEL,
+            "closed_trades": len(legacy_all_closed),
+            "wins": leg_wins,
+            "losses": len(legacy_all_closed) - leg_wins,
+            "net_pnl": leg_net,
+        },
         "setup_sources": setup_sources,
     }
 
     msg_lines = [
-        f"📊 *DAILY TRADING SUMMARY (15:45 IST) — {strategy_version}*",
+        f"📊 *DAILY TRADING SUMMARY (15:45 IST) — {strategy_version} ({engine_label})*",
         f"*Date:* `{date_str}` (IST)",
         "",
         f"• *Alerts Sent:* `{metrics['alerts_sent']}`",
@@ -198,7 +248,14 @@ def build_daily_v3_summary(
         f"• *NIFTY Open→Close:* `{nifty_pct_str}`",
         f"• *Integrity Audit (15:40 IST):* `{integrity_audit.get('flagged_trades', 0)}/{integrity_audit.get('trades_audited', 0)}` flagged "
         f"(fill_range `{integrity_audit.get('fill_outside_range_count', 0)}`, sl>live `{integrity_audit.get('sl_above_live_count', 0)}`, pnl_diff `{integrity_audit.get('pnl_mismatch_count', 0)}`)",
+        f"• *Cumulative v3.6+ (post-fix):* `{len(post_fix_all_closed)}` closed (`{pf_wins}W/{len(post_fix_all_closed)-pf_wins}L`) | `₹{pf_net:+,.2f}`",
     ]
+    if legacy_all_closed:
+        msg_lines.append("")
+        msg_lines.append(
+            f"*Legacy ({LEGACY_ENGINE_LABEL}):* `{len(legacy_all_closed)}` closed "
+            f"(`{leg_wins}W/{len(legacy_all_closed)-leg_wins}L`) | `₹{leg_net:+,.2f}`"
+        )
     if setup_sources:
         msg_lines.append("")
         msg_lines.append("*By Setup Source:*")
