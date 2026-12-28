@@ -26,6 +26,80 @@ class PaperTradingManager:
         self._chain_provider = None
         self.sanity_checker = TickSanityChecker()
 
+    @staticmethod
+    def _is_long_option(trade: PaperTrade) -> bool:
+        d = str(getattr(trade, "direction", "") or "").upper()
+        c = str(getattr(trade, "option_contract", "") or "").upper()
+        return ("BUY" in d) or c.endswith("CE") or c.endswith("PE")
+
+    def check_fill_sanity(
+        self,
+        trade: PaperTrade,
+        fill_price: float,
+        live_ltp: Optional[float] = None,
+        candle_low: Optional[float] = None,
+        candle_high: Optional[float] = None,
+        db: Optional[Session] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Guards every partial exit or close before booking:
+        - Rejects non-positive / near-zero fills.
+        - Rejects fills deviating > fill_sanity_max_ltp_diff_pct (default 2.0%) from live LTP.
+        - Rejects fills outside [candle_low, candle_high] +/- fill_sanity_candle_tolerance_pct (default 1.0%).
+        """
+        fp = float(fill_price or 0.0)
+        if fp <= 0.05:
+            return False, f"FILL_NON_POSITIVE: ₹{fp:.4f}"
+
+        max_ltp_diff_pct = get_system_setting_float("fill_sanity_max_ltp_diff_pct", 2.0, db=db)
+        candle_tol_pct = get_system_setting_float("fill_sanity_candle_tolerance_pct", 1.0, db=db)
+
+        if live_ltp is not None and float(live_ltp) > 0.05:
+            ltp_val = float(live_ltp)
+            diff_pct = abs(fp - ltp_val) / ltp_val * 100.0
+            if diff_pct > max_ltp_diff_pct:
+                return (
+                    False,
+                    f"FILL_OUTSIDE_LTP_BAND: fill ₹{fp:.2f} vs LTP ₹{ltp_val:.2f} "
+                    f"({diff_pct:.2f}% > {max_ltp_diff_pct:.2f}%)",
+                )
+
+        if candle_low is not None and candle_high is not None and float(candle_high) >= float(candle_low) > 0.0:
+            lo = float(candle_low)
+            hi = float(candle_high)
+            lo_bound = lo * (1.0 - candle_tol_pct / 100.0)
+            hi_bound = hi * (1.0 + candle_tol_pct / 100.0)
+            if fp < lo_bound or fp > hi_bound:
+                return (
+                    False,
+                    f"FILL_OUTSIDE_CANDLE_RANGE: fill ₹{fp:.2f} outside [{lo:.2f}, {hi:.2f}] "
+                    f"(tol {candle_tol_pct:.1f}%)",
+                )
+
+        return True, "OK"
+
+    def _record_fill_sanity_fail(
+        self,
+        trade: PaperTrade,
+        reason: str,
+        fill_price: float,
+        when: Optional[datetime] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        trade.audit_flag = self._append_audit_flag(trade.audit_flag, "FILL_SANITY_FAIL")
+        evt: Dict[str, Any] = {
+            "event": "FILL_SANITY_FAIL",
+            "reason": reason,
+            "fill_price": round(float(fill_price or 0.0), 4),
+            "timestamp": (when or get_current_utc_time()).isoformat(),
+            "contract": trade.option_contract,
+        }
+        if extra:
+            evt.update(extra)
+        self._append_trade_event(trade, evt)
+        logger.warning(f"[FILL_SANITY_FAIL] Trade #{trade.id} ({trade.option_contract}): {reason}")
+        return evt
+
     @property
     def chain_provider(self):
         if self._chain_provider is None:
@@ -444,7 +518,8 @@ class PaperTradingManager:
                     slippage_pct=trade.slippage_pct or 0.5,
                     exit_bid=exit_bid,
                     max_hold_mins=trade.max_holding_time_minutes,
-                    is_eod=is_eod
+                    is_eod=is_eod,
+                    db=db,
                 )
                 db.commit()
 
@@ -1056,7 +1131,10 @@ class PaperTradingManager:
         slippage_pct: float = 0.25,
         exit_bid: float = 0.0,
         is_eod: bool = False,
-        max_hold_mins: Optional[int] = None
+        max_hold_mins: Optional[int] = None,
+        candle_low: Optional[float] = None,
+        candle_high: Optional[float] = None,
+        db: Optional[Session] = None,
     ) -> List[Dict[str, Any]]:
         """
         Reusable, authoritative trade exit & partial booking management engine.
@@ -1100,6 +1178,30 @@ class PaperTradingManager:
 
         def _execute_slice(price_trigger: float, qty_to_close: int, reason: str):
             fill_price = _calc_fill(price_trigger)
+            eff_live_ltp = None
+            if option_low is None:
+                eff_live_ltp = exit_bid if (exit_bid > 0.05 and option_ltp > 0.05 and abs(exit_bid - option_ltp) / option_ltp * 100.0 <= 5.0) else option_ltp
+            eff_c_low = candle_low if candle_low is not None else option_low
+            eff_c_high = candle_high if candle_high is not None else option_high
+            sane_ok, sane_reason = self.check_fill_sanity(
+                trade=trade,
+                fill_price=fill_price,
+                live_ltp=eff_live_ltp,
+                candle_low=eff_c_low,
+                candle_high=eff_c_high,
+                db=db,
+            )
+            if not sane_ok:
+                fail_evt = self._record_fill_sanity_fail(
+                    trade=trade,
+                    reason=sane_reason,
+                    fill_price=fill_price,
+                    when=current_time,
+                    extra={"slice_reason": reason, "qty": qty_to_close, "live_ltp": option_ltp},
+                )
+                events.append(fail_evt)
+                return None
+
             brokerage_val = 20.0
             stt_val = round(0.000625 * fill_price * qty_to_close, 2)
             exchange_charges_val = round(0.00053 * fill_price * qty_to_close, 2)
@@ -1145,23 +1247,41 @@ class PaperTradingManager:
 
         # 2. EOD Auto-squareoff (Mandatory session close)
         if is_eod:
-            _execute_slice(option_ltp, trade.qty, "EOD_SQUAREOFF")
-            _finalize_close("EOD_SQUAREOFF", option_ltp)
+            if _execute_slice(option_ltp, trade.qty, "EOD_SQUAREOFF") is not None:
+                _finalize_close("EOD_SQUAREOFF", option_ltp)
             return events
 
         # 3. Stop Loss Check (Conservative deterministic intrabar rule: SL evaluated before Targets)
         # If candle touches both SL and Target within the same bar, SL is executed first.
+        max_fav_price = float(trade.entry_price or 0.0) + max(0.0, float(trade.mfe or 0.0))
+        if (
+            self._is_long_option(trade)
+            and trade.partial_exit_1
+            and float(trade.stop_loss or 0.0) > max_fav_price + 0.05
+        ):
+            fail_evt = self._record_fill_sanity_fail(
+                trade=trade,
+                reason=f"SL_INVARIANT_VIOLATION: stop_loss ₹{float(trade.stop_loss):.2f} > entry+mfe ₹{max_fav_price:.2f}",
+                fill_price=float(trade.stop_loss or 0.0),
+                when=current_time,
+                extra={"live_ltp": option_ltp},
+            )
+            events.append(fail_evt)
+            return events
+
         if low_val <= trade.stop_loss:
             reason = "TRAILED_SL_EXIT" if trade.partial_exit_1 else "SL_EXIT"
             orig_sl = float(trade.stop_loss or 0.0)
             risk_pts = trade.risk_points if getattr(trade, "risk_points", 0) and trade.risk_points > 0 else max(
                 0.5, abs((trade.entry_price or 0.0) - (trade.trailing_stop or orig_sl))
             )
-            if not trade.partial_exit_1:
-                trade.outcome_status = "SL_HIT"
             # Live tick: a price that gapped through the stop fills at the market, not the stop
             stop_px = option_ltp if option_low is None else trade.stop_loss
             exit_evt = _execute_slice(stop_px, trade.qty, reason)
+            if exit_evt is None:
+                return events
+            if not trade.partial_exit_1:
+                trade.outcome_status = "SL_HIT"
             fill_p = float(exit_evt.get("fill_price", orig_sl))
             trade.slippage_r = round((fill_p - orig_sl) / risk_pts, 4) if risk_pts > 0 else 0.0
             _finalize_close(reason, stop_px)
@@ -1169,47 +1289,62 @@ class PaperTradingManager:
 
         # 4. Target 1 Check (Book 40% initial_qty, Move SL to Break-even)
         if not trade.partial_exit_1 and trade.target_1 and high_val >= trade.target_1:
-            trade.partial_exit_1 = True
-            trade.outcome_status = "T1_HIT"
             qty_t1 = int(trade.initial_qty * 0.40)
             if qty_t1 <= 0 or qty_t1 > trade.qty:
                 qty_t1 = trade.qty // 2
             if qty_t1 > 0:
-                _execute_slice(trade.target_1, qty_t1, "T1_PARTIAL")
-                trade.stop_loss = max(trade.stop_loss, trade.entry_price)
+                t1_evt = _execute_slice(trade.target_1, qty_t1, "T1_PARTIAL")
+                if t1_evt is not None:
+                    trade.partial_exit_1 = True
+                    trade.outcome_status = "T1_HIT"
+                    new_sl = max(trade.stop_loss, trade.entry_price)
+                    if self._is_long_option(trade):
+                        new_sl = min(new_sl, max_fav_price, option_ltp - 0.01) if option_ltp > trade.entry_price else trade.stop_loss
+                    trade.stop_loss = max(trade.stop_loss, round(new_sl, 2))
+            else:
+                trade.partial_exit_1 = True
+                trade.outcome_status = "T1_HIT"
 
         # 5. Target 2 Check (Book 30% initial_qty, Trail SL to Target 1)
         if trade.partial_exit_1 and not trade.partial_exit_2 and trade.target_2 and high_val >= trade.target_2:
-            trade.partial_exit_2 = True
-            trade.outcome_status = "T2_HIT"
             qty_t2 = int(trade.initial_qty * 0.30)
             if qty_t2 <= 0 or qty_t2 > trade.qty:
                 qty_t2 = trade.qty // 2
             if qty_t2 > 0:
-                _execute_slice(trade.target_2, qty_t2, "T2_PARTIAL")
-                trade.stop_loss = max(trade.stop_loss, trade.target_1)
+                t2_evt = _execute_slice(trade.target_2, qty_t2, "T2_PARTIAL")
+                if t2_evt is not None:
+                    trade.partial_exit_2 = True
+                    trade.outcome_status = "T2_HIT"
+                    new_sl = max(trade.stop_loss, trade.target_1)
+                    if self._is_long_option(trade):
+                        new_sl = min(new_sl, max_fav_price, option_ltp - 0.01) if option_ltp > trade.target_1 else trade.stop_loss
+                    trade.stop_loss = max(trade.stop_loss, round(new_sl, 2))
+            else:
+                trade.partial_exit_2 = True
+                trade.outcome_status = "T2_HIT"
 
         # 6. Target 3 Check (Close remaining 30% position)
         if trade.partial_exit_2 and trade.target_3 and high_val >= trade.target_3:
-            trade.outcome_status = "T3_HIT"
-            _execute_slice(trade.target_3, trade.qty, "TP_EXIT")
-            _finalize_close("TP_EXIT", trade.target_3)
+            if _execute_slice(trade.target_3, trade.qty, "TP_EXIT") is not None:
+                trade.outcome_status = "T3_HIT"
+                _finalize_close("TP_EXIT", trade.target_3)
             return events
 
         # 7. Dynamic ATR Trailing Stop updates (Allowed ONLY AFTER T1 has been reached)
         if trade.partial_exit_1 and trade.status == "ACTIVE" and trade.qty > 0:
             ref_spot = spot_entry_price if spot_entry_price is not None else spot_price
+            sl_cap = min(option_ltp, max_fav_price) if self._is_long_option(trade) else option_ltp
             if "CALL" in trade.direction:
                 spot_trailing_stop = spot_price - 2.0 * atr
                 if spot_trailing_stop > ref_spot:
                     projected_sl = trade.entry_price + abs(option_delta) * (spot_trailing_stop - ref_spot)
-                    if trade.stop_loss < projected_sl < option_ltp:
+                    if trade.stop_loss < projected_sl < sl_cap:
                         trade.stop_loss = round(projected_sl, 2)
             else:
                 spot_trailing_stop = spot_price + 2.0 * atr
                 if spot_trailing_stop < ref_spot:
                     projected_sl = trade.entry_price + abs(option_delta) * (ref_spot - spot_trailing_stop)
-                    if trade.stop_loss < projected_sl < option_ltp:
+                    if trade.stop_loss < projected_sl < sl_cap:
                         trade.stop_loss = round(projected_sl, 2)
 
         # 8. Structure-Based & Extended Holding Time Window (15 - 30 minutes)
@@ -1227,8 +1362,8 @@ class PaperTradingManager:
                 if (trade.current_price and trade.current_price > trade.entry_price) and dur_mins < 35.0:
                     pass  # Let winning trend continue running to targets
                 else:
-                    _execute_slice(option_ltp, trade.qty, "TIME_EXIT")
-                    _finalize_close("TIME_EXIT", option_ltp)
+                    if _execute_slice(option_ltp, trade.qty, "TIME_EXIT") is not None:
+                        _finalize_close("TIME_EXIT", option_ltp)
                     return events
 
         return events

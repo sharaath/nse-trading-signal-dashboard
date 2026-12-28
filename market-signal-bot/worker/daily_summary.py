@@ -22,7 +22,7 @@ def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> bool:
     flag = audit_flag or ""
-    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG")):
+    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG", "PHANTOM_TRAIL_FILL", "TRAIL_STOP_JUMP", "FILL_SANITY_FAIL")):
         return False
     if (data_source or "").lower() in ("simulated", "synthetic", "test", "fallback", "offline"):
         return False
@@ -149,6 +149,14 @@ def build_daily_v3_summary(
 
     nifty_pct_val = round(float(nifty_open_close_pct), 2) if nifty_open_close_pct is not None else None
     nifty_pct_str = f"{nifty_pct_val:+.2f}%" if nifty_pct_val is not None else "N/A"
+    integrity_audit = RUNTIME_TELEMETRY.get_integrity_audit(date_str) or {
+        "trades_audited": 0,
+        "flagged_trades": 0,
+        "fill_outside_range_count": 0,
+        "sl_above_live_count": 0,
+        "pnl_mismatch_count": 0,
+        "total_issues": 0,
+    }
 
     metrics = {
         "date_ist": date_str,
@@ -169,6 +177,7 @@ def build_daily_v3_summary(
         "version_ce_trades": version_ce_trades,
         "version_pe_trades": version_pe_trades,
         "nifty_open_close_pct": nifty_pct_val,
+        "integrity_audit": integrity_audit,
         "setup_sources": setup_sources,
     }
 
@@ -187,6 +196,8 @@ def build_daily_v3_summary(
         f"• *Distinct Trading Days ({strategy_version}):* `{metrics['distinct_trading_days']}`",
         f"• *Version CE / PE Trades:* `{metrics['version_ce_trades']}` / `{metrics['version_pe_trades']}`",
         f"• *NIFTY Open→Close:* `{nifty_pct_str}`",
+        f"• *Integrity Audit (15:40 IST):* `{integrity_audit.get('flagged_trades', 0)}/{integrity_audit.get('trades_audited', 0)}` flagged "
+        f"(fill_range `{integrity_audit.get('fill_outside_range_count', 0)}`, sl>live `{integrity_audit.get('sl_above_live_count', 0)}`, pnl_diff `{integrity_audit.get('pnl_mismatch_count', 0)}`)",
     ]
     if setup_sources:
         msg_lines.append("")

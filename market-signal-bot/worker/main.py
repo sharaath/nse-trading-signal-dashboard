@@ -1336,7 +1336,12 @@ def check_and_record_late_job(
     if delay > threshold_seconds:
         sched_iso = sched.astimezone(IST).isoformat()
         logger.warning(f"[LATE_JOB] Job '{job_id}' started {delay:.1f}s late (scheduled {sched_iso}).")
-        RUNTIME_TELEMETRY.record_late_job(job_id=job_id, delay_seconds=delay, scheduled_time=sched_iso)
+        RUNTIME_TELEMETRY.record_late_job(
+            job_id=job_id,
+            delay_seconds=delay,
+            scheduled_time=sched_iso,
+            date_ist=sched.astimezone(IST).strftime("%Y-%m-%d"),
+        )
         return delay
     return None
 
@@ -1486,6 +1491,15 @@ def main():
             finally:
                 db_clean.close()
 
+        def run_integrity_audit_1540():
+            ist_now = get_current_ist_time()
+            if not is_trading_day(ist_now):
+                closed_reason = get_market_closed_reason(ist_now) or "non-trading day"
+                print(f"[{ist_now}] market closed ({closed_reason}). Skipping 15:40 integrity audit.")
+                return
+            from worker.integrity_audit import run_daily_integrity_audit
+            run_daily_integrity_audit(target_date_ist=ist_now.date(), provider=get_data_provider())
+
         def run_daily_summary_1545():
             ist_now = get_current_ist_time()
             if not is_trading_day(ist_now):
@@ -1511,6 +1525,7 @@ def main():
 
         scheduler.add_job(daily_angel_session_refresh, 'cron', id='daily_angel_session_refresh', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
         scheduler.add_job(run_eod_squareoff_job, 'cron', id='eod_squareoff_1525', day_of_week='mon-fri', hour=15, minute=25, timezone=IST)
+        scheduler.add_job(run_integrity_audit_1540, 'cron', id='integrity_audit_1540', day_of_week='mon-fri', hour=15, minute=40, timezone=IST)
         scheduler.add_job(run_daily_summary_1545, 'cron', id='daily_summary_1545', day_of_week='mon-fri', hour=15, minute=45, timezone=IST)
         scheduler.add_job(run_daily_snapshot_cleanup, 'cron', id='daily_snapshot_cleanup', day_of_week='mon-fri', hour=16, minute=0, timezone=IST)
         scheduler.add_job(run_market_scan, 'interval', id='run_market_scan', minutes=1, next_run_time=datetime.now(IST))

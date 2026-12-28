@@ -78,6 +78,8 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "data_gap_stale_seconds": "30.0",
     "ws_429_cooldown_seconds": "120.0",
     "daily_summary_time_ist": "15:45",
+    "fill_sanity_max_ltp_diff_pct": "2.0",
+    "fill_sanity_candle_tolerance_pct": "1.0",
 
     # Risk & Session limits
     "max_daily_loss": "5000",
@@ -204,6 +206,8 @@ NON_STRATEGY_SETTING_KEYS = frozenset({
     "data_gap_stale_seconds",
     "ws_429_cooldown_seconds",
     "daily_summary_time_ist",
+    "fill_sanity_max_ltp_diff_pct",
+    "fill_sanity_candle_tolerance_pct",
     "telegram_chat_id",
     "max_acceptable_age_spot",
     "max_acceptable_age_option_chain",

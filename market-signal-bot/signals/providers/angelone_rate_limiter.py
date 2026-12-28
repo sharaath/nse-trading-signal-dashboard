@@ -23,6 +23,7 @@ class RuntimeTelemetry:
         self._ws_events: List[Dict[str, Any]] = []
         self._outages_by_date: Dict[str, List[Dict[str, Any]]] = {}
         self._late_jobs_by_date: Dict[str, List[Dict[str, Any]]] = {}
+        self._integrity_audits_by_date: Dict[str, Dict[str, Any]] = {}
         self._active_outage_start_utc: Optional[datetime] = None
         self._active_outage_alerted: bool = False
 
@@ -184,10 +185,24 @@ class RuntimeTelemetry:
         with self._lock:
             return list(self._late_jobs_by_date.get(key, []))
 
+    def record_integrity_audit(self, result: Dict[str, Any], date_ist: Optional[str] = None):
+        key = date_ist or result.get("date_ist") or self._today_ist_str()
+        with self._lock:
+            self._integrity_audits_by_date[key] = dict(result)
+
+    def get_integrity_audit(self, date_ist: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        key = date_ist or self._today_ist_str()
+        with self._lock:
+            data = self._integrity_audits_by_date.get(key)
+            return dict(data) if data is not None else None
+
     def reset(self):
         with self._lock:
             self._errors_by_date.clear()
             self._ws_events.clear()
+            self._outages_by_date.clear()
+            self._late_jobs_by_date.clear()
+            self._integrity_audits_by_date.clear()
             self._outages_by_date.clear()
             self._late_jobs_by_date.clear()
             self._active_outage_start_utc = None

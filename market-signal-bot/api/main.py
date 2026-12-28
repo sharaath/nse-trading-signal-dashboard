@@ -1088,22 +1088,44 @@ def health(db: Session = Depends(get_db)):
         "late_job_count_today": int(worker_ws_status.get("late_job_count_today", 0) or 0),
     }
 
-def _is_trade_excluded(t: PaperTrade, include_simulated: bool = False, strategy_version: Optional[str] = None) -> bool:
+EXCLUDED_AUDIT_FLAGS = (
+    "PHANTOM_LIMIT_FILL",
+    "OFF_HOURS_TEST",
+    "BAD_TICK_EXIT",
+    "MAX_PREMIUM_BUG",
+    "STALE_SPOT_DATA_BUG",
+    "DATA_GAP_BLIND",
+    "HOLIDAY_TRADE",
+    "ENGINE_SYMBOL_BUG",
+    "PHANTOM_TRAIL_FILL",
+    "TRAIL_STOP_JUMP",
+    "FILL_SANITY_FAIL",
+)
+
+
+def _is_trade_excluded(
+    t: PaperTrade,
+    include_simulated: bool = False,
+    strategy_version: Optional[str] = None,
+    include_flagged: bool = False,
+) -> bool:
     """
     Filters PaperTrade rows for analytics:
-    - Always excludes phantom limit fills, off-hours test rows, bad near-zero tick exits,
-      and audited bug rows (MAX_PREMIUM_BUG, STALE_SPOT_DATA_BUG).
+    - By default (include_flagged=False), excludes phantom limit fills, off-hours test rows,
+      bad near-zero tick exits, and audited bug rows (MAX_PREMIUM_BUG, STALE_SPOT_DATA_BUG,
+      DATA_GAP_BLIND, HOLIDAY_TRADE, PHANTOM_TRAIL_FILL, TRAIL_STOP_JUMP, FILL_SANITY_FAIL).
     - Excludes simulated/synthetic/test rows by default unless include_simulated=True.
-    - Optionally filters by strategy_version (e.g., 'v3', 'v3.1').
+    - Optionally filters by strategy_version (e.g., 'v3', 'v3.5', 'v3.6').
     """
     flag = t.audit_flag or ""
-    if any(bad in flag for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG")):
-        return True
+    if not include_flagged:
+        if any(bad in flag for bad in EXCLUDED_AUDIT_FLAGS):
+            return True
+        if (t.data_source or "").lower() == "test":
+            return True
     src = (t.data_source or "").lower()
-    if src == "test":
-        return True
     if not include_simulated:
-        if src in ("simulated", "synthetic", "fallback", "offline") or "SIMULATED_DATA" in flag:
+        if src in ("simulated", "synthetic", "fallback", "offline") or (not include_flagged and "SIMULATED_DATA" in flag):
             return True
     if strategy_version is not None:
         if (getattr(t, "strategy_version", None) or "") != strategy_version:
@@ -1114,12 +1136,18 @@ def _is_trade_excluded(t: PaperTrade, include_simulated: bool = False, strategy_
 def _compute_plan_comparison(
     db: Session,
     include_simulated: bool = False,
-    strategy_version: Optional[str] = None
+    strategy_version: Optional[str] = None,
+    include_flagged: bool = False,
 ) -> Dict[str, Any]:
     """Computes fill rate, missed-move rate, win rate, and average R per plan type (PLAN_A vs PLAN_B)."""
     all_trades = [
         t for t in db.query(PaperTrade).all()
-        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
+        if not _is_trade_excluded(
+            t,
+            include_simulated=include_simulated,
+            strategy_version=strategy_version,
+            include_flagged=include_flagged,
+        )
     ]
     comparison: Dict[str, Any] = {}
     for plan_key in ["PLAN_A", "PLAN_B"]:
@@ -1152,19 +1180,20 @@ def _compute_plan_comparison(
         }
     return comparison
 
-def _distinct_analytics_versions(db: Session, include_simulated: bool = False) -> List[str]:
+def _distinct_analytics_versions(db: Session, include_simulated: bool = False, include_flagged: bool = False) -> List[str]:
     """Returns distinct strategy_version labels present across non-excluded trades/alerts."""
     versions = {
         getattr(t, "strategy_version", None)
         for t in db.query(PaperTrade).all()
-        if getattr(t, "strategy_version", None) and not _is_trade_excluded(t, include_simulated=include_simulated)
+        if getattr(t, "strategy_version", None)
+        and not _is_trade_excluded(t, include_simulated=include_simulated, include_flagged=include_flagged)
     }
     versions |= {
         getattr(a, "strategy_version", None)
         for a in db.query(OptionMomentumHistory).all()
         if getattr(a, "strategy_version", None)
-        and (a.data_source or "").lower() != "test"
-        and not any(bad in (a.audit_flag or "") for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG"))
+        and (include_flagged or (a.data_source or "").lower() != "test")
+        and (include_flagged or not any(bad in (a.audit_flag or "") for bad in EXCLUDED_AUDIT_FLAGS))
         and (include_simulated or (a.data_source or "").lower() not in ("simulated", "synthetic", "fallback", "offline"))
     }
     return sorted(versions)
@@ -1175,9 +1204,10 @@ def _build_performance_payload(
     trades: List[PaperTrade],
     include_simulated: bool = False,
     strategy_version: Optional[str] = None,
+    include_flagged: bool = False,
 ) -> Dict[str, Any]:
     total_signals = db.query(SignalHistory).count()
-    plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version)
+    plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
 
     if not trades:
         total_no_trades = db.query(SignalHistory).filter(SignalHistory.signal == "HOLD").count()
@@ -1335,20 +1365,21 @@ def _build_performance_payload(
 def get_analytics_performance(
     db: Session = Depends(get_db),
     include_simulated: bool = False,
-    strategy_version: Optional[str] = None
+    strategy_version: Optional[str] = None,
+    include_flagged: bool = False,
 ):
     """Calculates Gross vs Net metrics from Trade Journal logs, separating strategy versions (e.g., v3.1 vs v3.2)."""
     all_closed = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
     trades = [
         t for t in all_closed
-        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
+        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     ]
-    payload = _build_performance_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version)
+    payload = _build_performance_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     if strategy_version is None:
         by_ver: Dict[str, Any] = {}
-        for ver in _distinct_analytics_versions(db, include_simulated=include_simulated):
-            ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver)]
-            by_ver[ver] = _build_performance_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver)
+        for ver in _distinct_analytics_versions(db, include_simulated=include_simulated, include_flagged=include_flagged):
+            ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)]
+            by_ver[ver] = _build_performance_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)
         payload["by_strategy_version"] = by_ver
     return payload
 
@@ -1359,8 +1390,9 @@ def _build_breakdown_payload(
     trades: List[PaperTrade],
     include_simulated: bool = False,
     strategy_version: Optional[str] = None,
+    include_flagged: bool = False,
 ) -> Dict[str, Any]:
-    plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version)
+    plan_comparison = _compute_plan_comparison(db, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     if not trades:
         return {"setups": {}, "setup_types": {}, "setup_sources": {}, "plan_comparison": plan_comparison, "signal_quality": {}, "ml_probability": {}, "time_of_day": {}}
 
@@ -1488,20 +1520,21 @@ def _build_breakdown_payload(
 def get_analytics_breakdown(
     db: Session = Depends(get_db),
     include_simulated: bool = False,
-    strategy_version: Optional[str] = None
+    strategy_version: Optional[str] = None,
+    include_flagged: bool = False,
 ):
     """Provides strategy setup, signal score quality and time-of-day breakdowns, separating strategy versions."""
     all_closed = db.query(PaperTrade).filter(PaperTrade.status == "CLOSED").all()
     trades = [
         t for t in all_closed
-        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version)
+        if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     ]
-    payload = _build_breakdown_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version)
+    payload = _build_breakdown_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     if strategy_version is None:
         by_ver: Dict[str, Any] = {}
-        for ver in _distinct_analytics_versions(db, include_simulated=include_simulated):
-            ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver)]
-            by_ver[ver] = _build_breakdown_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver)
+        for ver in _distinct_analytics_versions(db, include_simulated=include_simulated, include_flagged=include_flagged):
+            ver_trades = [t for t in all_closed if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)]
+            by_ver[ver] = _build_breakdown_payload(db, ver_trades, include_simulated=include_simulated, strategy_version=ver, include_flagged=include_flagged)
         payload["by_strategy_version"] = by_ver
     return payload
 
@@ -1509,11 +1542,12 @@ def get_analytics_breakdown(
 def get_analytics_report(
     db: Session = Depends(get_db),
     include_simulated: bool = False,
-    strategy_version: Optional[str] = None
+    strategy_version: Optional[str] = None,
+    include_flagged: bool = False,
 ):
     """Generates an automated markdown report summarizing paper-trading session metrics."""
-    perf = get_analytics_performance(db, include_simulated=include_simulated, strategy_version=strategy_version)
-    breakdown = get_analytics_breakdown(db, include_simulated=include_simulated, strategy_version=strategy_version)
+    perf = get_analytics_performance(db, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
+    breakdown = get_analytics_breakdown(db, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     
     rep = (
         f"# Automated Paper-Trading Validation Report\n"
