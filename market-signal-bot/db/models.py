@@ -326,6 +326,65 @@ class SettingChange(Base):
     source = Column(String, nullable=True)
     commit_hash = Column(String, nullable=True)
 
+def install_system_settings_audit_triggers(target_engine=None) -> None:
+    """
+    Installs SQLite triggers on `system_settings` so any direct INSERT, UPDATE, or DELETE
+    (including raw sqlite3 edits bypassing update_system_setting) is logged in `setting_changes`.
+    Runtime heartbeat keys (`worker_heartbeat`, `worker_ws_status`) are excluded.
+    """
+    eng = target_engine or engine
+    if eng.dialect.name != "sqlite":
+        return
+
+    trigger_sqls = [
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_system_settings_audit_insert
+        AFTER INSERT ON system_settings
+        WHEN NEW."key" NOT IN ('worker_heartbeat', 'worker_ws_status')
+         AND NOT EXISTS (
+             SELECT 1 FROM setting_changes sc
+             WHERE sc."key" = NEW."key"
+               AND sc.new_value = NEW.value
+               AND COALESCE(sc.source, '') != 'direct_db'
+               AND abs(julianday('now') - julianday(sc.timestamp)) * 86400.0 < 5.0
+         )
+        BEGIN
+            INSERT INTO setting_changes (timestamp, "key", old_value, new_value, source, commit_hash)
+            VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), NEW."key", NULL, NEW.value, 'direct_db', NULL);
+        END;
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_system_settings_audit_update
+        AFTER UPDATE OF value ON system_settings
+        WHEN OLD.value IS NOT NEW.value
+         AND NEW."key" NOT IN ('worker_heartbeat', 'worker_ws_status')
+         AND NOT EXISTS (
+             SELECT 1 FROM setting_changes sc
+             WHERE sc."key" = NEW."key"
+               AND sc.new_value = NEW.value
+               AND COALESCE(sc.source, '') != 'direct_db'
+               AND abs(julianday('now') - julianday(sc.timestamp)) * 86400.0 < 5.0
+         )
+        BEGIN
+            INSERT INTO setting_changes (timestamp, "key", old_value, new_value, source, commit_hash)
+            VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), NEW."key", OLD.value, NEW.value, 'direct_db', NULL);
+        END;
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_system_settings_audit_delete
+        AFTER DELETE ON system_settings
+        WHEN OLD."key" NOT IN ('worker_heartbeat', 'worker_ws_status')
+        BEGIN
+            INSERT INTO setting_changes (timestamp, "key", old_value, new_value, source, commit_hash)
+            VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), OLD."key", OLD.value, '<DELETED>', 'direct_db', NULL);
+        END;
+        """,
+    ]
+    with eng.begin() as conn:
+        for sql in trigger_sqls:
+            conn.execute(text(sql))
+
+
 # Create tables and auto-migrate missing columns in startup
 def init_db():
     Base.metadata.create_all(bind=engine)
@@ -344,6 +403,7 @@ def init_db():
         for table in Base.metadata.tables.values():
             for idx in table.indexes:
                 idx.create(bind=engine, checkfirst=True)
+        install_system_settings_audit_triggers(engine)
     except Exception as e:
         print(f"Warning during DB auto-migration: {e}")
 

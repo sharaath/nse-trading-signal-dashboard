@@ -10,7 +10,7 @@ from config.system_settings import (
     get_system_setting_int,
 )
 from db.instruments import get_lot_size
-from db.models import AlertCooldownState, DailyAlertQuota, ScanLog
+from db.models import AlertCooldownState, DailyAlertQuota, DataQuality, ScanLog
 from signals.market_hours import (
     get_current_utc_time,
     is_signal_allowed_hours,
@@ -176,6 +176,39 @@ def log_blocked_contract_scan(
     return entry
 
 
+def _parse_timestamp_to_utc(val: Any) -> Optional[datetime]:
+    """Parses datetime, pandas Timestamp, ISO strings, or 'DD-Mon-YYYY HH:MM:SS' (IST) into UTC datetime."""
+    if val is None:
+        return None
+    if hasattr(val, "to_pydatetime"):
+        val = val.to_pydatetime()
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+    raw = str(val).strip()
+    if not raw:
+        return None
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M"):
+        try:
+            return datetime.strptime(raw, fmt).replace(tzinfo=IST).astimezone(timezone.utc)
+        except ValueError:
+            continue
+    try:
+        iso_s = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(iso_s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _market_key_for_dq(symbol: str) -> str:
+    s = str(symbol or "").upper().replace("^", "")
+    if "BANK" in s:
+        return "BANK_NIFTY"
+    if "SENSEX" in s or "BSESN" in s:
+        return "SENSEX"
+    return "NIFTY"
+
+
 def _extract_contract_price(contract: Dict[str, Any]) -> float:
     for key in ("lastPrice", "new_premium", "option_entry", "entry_price", "price"):
         val = contract.get(key)
@@ -264,6 +297,76 @@ def passes_all_gates(
             ):
                 window_desc = "09:45-11:15 / 13:15-14:30 IST" if skip_midday else "09:30-14:30 IST"
                 return False, f"OUTSIDE_SIGNAL_WINDOW: outside {window_desc}"
+
+    # 2b. Data-freshness gate (enforced across ONE_MIN_SPIKE, DAY_CHANGE_SCAN, and paper-trade paths)
+    if ctx.get("enforce_freshness", True) and data_source not in ("simulated", "synthetic", "test"):
+        ref_utc = _parse_timestamp_to_utc(ctx.get("now_utc")) or get_current_utc_time()
+        max_spot_age = get_system_setting_float("max_acceptable_age_spot", 60.0, db=db)
+        max_chain_age = get_system_setting_float("max_acceptable_age_option_chain", 180.0, db=db)
+
+        # Spot age check (explicit age -> explicit timestamp -> DataQuality row when no live tick passed)
+        spot_age_val: Optional[float] = None
+        if ctx.get("spot_age_seconds") is not None:
+            spot_age_val = float(ctx["spot_age_seconds"])
+        elif contract.get("spot_age_seconds") is not None:
+            spot_age_val = float(contract["spot_age_seconds"])
+        else:
+            spot_ts_raw = ctx.get("spot_timestamp") or contract.get("spot_timestamp")
+            spot_ts_utc = _parse_timestamp_to_utc(spot_ts_raw)
+            if spot_ts_utc is not None:
+                spot_age_val = max(0.0, (ref_utc - spot_ts_utc).total_seconds())
+            elif db is not None and ctx.get("enforce_market_hours", False):
+                dq_row = db.query(DataQuality).filter(DataQuality.symbol == _market_key_for_dq(symbol)).first()
+                if dq_row is not None and dq_row.timestamp is not None:
+                    dq_ts_utc = _parse_timestamp_to_utc(dq_row.timestamp)
+                    if dq_ts_utc is not None:
+                        spot_age_val = max(float(dq_row.age_seconds or 0.0), (ref_utc - dq_ts_utc).total_seconds())
+        if spot_age_val is not None:
+            meta["spot_age_seconds"] = round(spot_age_val, 2)
+            if spot_age_val > max_spot_age:
+                return False, f"STALE_SPOT_DATA: age {spot_age_val:.1f}s > max_acceptable_age_spot {max_spot_age:.0f}s"
+
+        # Spot candle DataFrame staleness guard (e.g. Dec 25 frozen Dec 24 candles)
+        spot_df = ctx.get("spot_df") if ctx.get("spot_df") is not None else contract.get("spot_df")
+        if spot_df is not None and getattr(spot_df, "empty", True) is False:
+            try:
+                last_bar_utc = _parse_timestamp_to_utc(spot_df.index[-1])
+                if last_bar_utc is not None:
+                    bar_age = max(0.0, (ref_utc - last_bar_utc).total_seconds())
+                    interval_secs = 60.0
+                    if len(spot_df.index) >= 2:
+                        prev_bar_utc = _parse_timestamp_to_utc(spot_df.index[-2])
+                        if prev_bar_utc is not None:
+                            diff = abs((last_bar_utc - prev_bar_utc).total_seconds())
+                            if 60.0 <= diff <= 3600.0:
+                                interval_secs = diff
+                    allowed_bar_age = max_spot_age + interval_secs
+                    meta["spot_bar_age_seconds"] = round(bar_age, 2)
+                    if bar_age > allowed_bar_age:
+                        return False, f"STALE_SPOT_DATA: last candle age {bar_age:.1f}s > {allowed_bar_age:.0f}s"
+            except Exception:
+                pass
+
+        # Option-chain age check (explicit age -> chain_timestamp -> chain_records.timestamp)
+        chain_age_val: Optional[float] = None
+        if ctx.get("chain_age_seconds") is not None:
+            chain_age_val = float(ctx["chain_age_seconds"])
+        elif contract.get("chain_age_seconds") is not None:
+            chain_age_val = float(contract["chain_age_seconds"])
+        else:
+            chain_records_raw = ctx.get("chain_records") or {}
+            chain_ts_raw = (
+                ctx.get("chain_timestamp")
+                or contract.get("chain_timestamp")
+                or (chain_records_raw.get("timestamp") if isinstance(chain_records_raw, dict) else None)
+            )
+            chain_ts_utc = _parse_timestamp_to_utc(chain_ts_raw)
+            if chain_ts_utc is not None:
+                chain_age_val = max(0.0, (ref_utc - chain_ts_utc).total_seconds())
+        if chain_age_val is not None:
+            meta["chain_age_seconds"] = round(chain_age_val, 2)
+            if chain_age_val > max_chain_age:
+                return False, f"STALE_OPTION_CHAIN: age {chain_age_val:.1f}s > max_acceptable_age_option_chain {max_chain_age:.0f}s"
 
     # 3. Tick price sanity check
     min_valid_price = get_system_setting_float("tick_min_valid_price", 0.05, db=db)

@@ -203,6 +203,12 @@ class OptionMomentumDetector:
             "now_ist": option_chain.get("_now_ist"),
             "now_utc": option_chain.get("_now_utc") or get_current_utc_time(),
             "explicit_test_flag": bool(option_chain.get("_explicit_test_flag", False)),
+            "enforce_freshness": bool(option_chain.get("_enforce_freshness", True)),
+            "spot_df": option_chain.get("_spot_df"),
+            "spot_age_seconds": option_chain.get("_spot_age_seconds"),
+            "spot_timestamp": option_chain.get("_spot_timestamp"),
+            "chain_age_seconds": option_chain.get("chain_age_seconds") or option_chain.get("_chain_age_seconds"),
+            "chain_timestamp": option_chain.get("records", {}).get("timestamp") if isinstance(option_chain.get("records"), dict) else None,
         }
         passed, reason = passes_all_gates(contract_payload, gate_ctx)
         return passed, reason, gate_ctx.get("gate_meta", {})

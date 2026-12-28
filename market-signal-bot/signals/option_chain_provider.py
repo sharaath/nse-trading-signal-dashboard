@@ -300,6 +300,7 @@ class NSEOptionChainProvider:
 
             # Batch query authentic market quotes via SmartAPI getMarketData FULL mode
             market_data_fetched = False
+            latest_feed_dt: Optional[datetime] = None
             try:
                 # Angel One getMarketData accepts up to 50 tokens in exchangeTokens dict
                 quote_res, sc, jwt = self._call_smartapi_with_token_retry(
@@ -308,6 +309,16 @@ class NSEOptionChainProvider:
                 if quote_res and quote_res.get("status") and quote_res.get("data"):
                     fetched_items = quote_res["data"].get("fetched", [])
                     for q in fetched_items:
+                        feed_ts_raw = q.get("exchFeedTime") or q.get("exchTradeTime")
+                        if feed_ts_raw:
+                            for fmt in ("%d-%b-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+                                try:
+                                    parsed_ft = datetime.strptime(str(feed_ts_raw).strip(), fmt).replace(tzinfo=IST)
+                                    if latest_feed_dt is None or parsed_ft > latest_feed_dt:
+                                        latest_feed_dt = parsed_ft
+                                    break
+                                except Exception:
+                                    continue
                         tok = str(q.get("symbolToken") or q.get("token"))
                         if tok in token_map:
                             meta = token_map[tok]
@@ -395,12 +406,14 @@ class NSEOptionChainProvider:
             data_list = [v for v in rows_by_strike.values() if v["CE"] or v["PE"]]
             if data_list:
                 expiry_str_fmt = target_expiry.strftime("%d-%b-%Y")
-                logger.info(f"[OPTION_DATA_UPDATED] Fetched live option chain for {symbol} directly from Angel One (Spot: {spot_price}, Strikes: {len(data_list)})")
+                quote_ts_dt = latest_feed_dt or now_dt
+                logger.info(f"[OPTION_DATA_UPDATED] Fetched live option chain for {symbol} directly from Angel One (Spot: {spot_price}, Strikes: {len(data_list)}, FeedTs: {quote_ts_dt.strftime('%d-%b-%Y %H:%M:%S')})")
                 return {
                     "records": {
                         "underlyingValue": spot_price,
                         "expiryDates": [expiry_str_fmt],
-                        "timestamp": now_dt.strftime("%d-%b-%Y %H:%M:%S"),
+                        "timestamp": quote_ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
+                        "fetch_timestamp": now_dt.strftime("%d-%b-%Y %H:%M:%S"),
                         "data": data_list
                     },
                     "data_source": "live",

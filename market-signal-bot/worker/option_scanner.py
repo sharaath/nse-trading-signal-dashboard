@@ -353,7 +353,12 @@ def create_dual_paper_trades_for_alert(
     trade_plan: TradePlan,
     current_ltp: float,
     data_source: str = "live",
-    explicit_test_flag: bool = False
+    explicit_test_flag: bool = False,
+    chain_timestamp: Optional[Any] = None,
+    spot_timestamp: Optional[Any] = None,
+    spot_age_seconds: Optional[float] = None,
+    chain_age_seconds: Optional[float] = None,
+    spot_df: Optional[Any] = None,
 ) -> Tuple[Optional[PaperTrade], Optional[PaperTrade]]:
     """
     Creates BOTH a Plan A (Market + configurable slippage) and Plan B (Pending Limit)
@@ -375,6 +380,12 @@ def create_dual_paper_trades_for_alert(
         "explicit_test_flag": explicit_test_flag,
         "trade_plan": trade_plan,
         "enforce_atr_sl": trade_plan is not None,
+        "enforce_freshness": True,
+        "chain_timestamp": chain_timestamp,
+        "spot_timestamp": spot_timestamp,
+        "spot_age_seconds": spot_age_seconds,
+        "chain_age_seconds": chain_age_seconds,
+        "spot_df": spot_df,
     }
     plan_a_entry = float(trade_plan.plan_a.entry_price) if (trade_plan and getattr(trade_plan, "plan_a", None)) else 0.0
     check_price = max(float(current_ltp or 0.0), float(getattr(history_entry, "new_premium", 0.0) or 0.0), plan_a_entry)
@@ -577,6 +588,18 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
             except Exception:
                 pass
 
+            # Populate live spot tick freshness for passes_all_gates()
+            try:
+                from signals.providers.realtime_provider import GLOBAL_MARKET_CACHE
+                cache_key = "NSE:NIFTYBANK-INDEX" if "BANK" in symbol else "NSE:NIFTY50-INDEX"
+                live_tick = GLOBAL_MARKET_CACHE.get_data(cache_key)
+                if live_tick and live_tick.get("timestamp") is not None:
+                    chain["_spot_timestamp"] = live_tick["timestamp"]
+            except Exception:
+                pass
+
+            chain["_now_ist"] = ist_now
+            chain["_now_utc"] = utc_now
             chain["_record_blocked"] = True
             chain["_blocked_candidates"] = []
 
@@ -626,6 +649,12 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     "chain_records": chain.get("records", {}),
                     "oi_flow_fn": check_smart_money_oi_flow,
                     "enforce_cooldown": True,
+                    "enforce_freshness": True,
+                    "spot_df": chain.get("_spot_df"),
+                    "spot_timestamp": chain.get("_spot_timestamp"),
+                    "spot_age_seconds": chain.get("_spot_age_seconds"),
+                    "chain_timestamp": chain.get("records", {}).get("timestamp") if isinstance(chain.get("records"), dict) else None,
+                    "chain_age_seconds": chain.get("chain_age_seconds"),
                     "cooldown_fn": lambda c, p, db=db: (
                         (False, f"Cooldown/daily cap active for {c}")
                         if is_recent_duplicate(c, p, db=db)
@@ -825,7 +854,12 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         trade_plan=trade_plan,
                         current_ltp=current_price,
                         data_source=effective_data_source,
-                        explicit_test_flag=explicit_test_flag or (gate_data_source == "test")
+                        explicit_test_flag=explicit_test_flag or (gate_data_source == "test"),
+                        chain_timestamp=chain.get("records", {}).get("timestamp") if isinstance(chain.get("records"), dict) else None,
+                        spot_timestamp=chain.get("_spot_timestamp"),
+                        spot_age_seconds=chain.get("_spot_age_seconds"),
+                        chain_age_seconds=chain.get("chain_age_seconds"),
+                        spot_df=chain.get("_spot_df"),
                     )
 
                 logger.info(f"OPTION TRADE SIGNAL ({effective_data_source} | {strategy_ver}): {alert['contract']} | Setup: {setup_type_val} | Price: ₹{current_price:.2f}")

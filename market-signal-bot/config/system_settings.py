@@ -224,12 +224,7 @@ def update_system_setting(
             "strategy_version": get_system_setting_str("strategy_version", DEFAULT_SYSTEM_SETTINGS["strategy_version"], db=db),
         }
 
-    if row is None:
-        row = SystemSettings(key=key, value=new_val_str)
-        db.add(row)
-    else:
-        row.value = new_val_str
-
+    # Record SettingChange BEFORE mutating system_settings so SQLite audit triggers do not double-log.
     bumped = False
     new_version = None
     if key != "worker_heartbeat":
@@ -243,14 +238,12 @@ def update_system_setting(
         ))
 
     is_strategy_change = (key not in NON_STRATEGY_SETTING_KEYS) and (old_val_str is not None)
+    ver_row = None
+    curr_ver = None
     if is_strategy_change:
         ver_row = db.query(SystemSettings).filter(SystemSettings.key == "strategy_version").first()
         curr_ver = ver_row.value if ver_row else DEFAULT_SYSTEM_SETTINGS["strategy_version"]
         new_version = bump_strategy_version_str(curr_ver)
-        if ver_row is None:
-            db.add(SystemSettings(key="strategy_version", value=new_version))
-        else:
-            ver_row.value = new_version
         db.add(SettingChange(
             timestamp=now_u,
             key="strategy_version",
@@ -260,6 +253,21 @@ def update_system_setting(
             commit_hash=commit_hash,
         ))
         bumped = True
+
+    if key != "worker_heartbeat":
+        db.flush()
+
+    if row is None:
+        row = SystemSettings(key=key, value=new_val_str)
+        db.add(row)
+    else:
+        row.value = new_val_str
+
+    if is_strategy_change and new_version is not None:
+        if ver_row is None:
+            db.add(SystemSettings(key="strategy_version", value=new_version))
+        else:
+            ver_row.value = new_version
 
     db.commit()
     clear_system_settings_cache()
