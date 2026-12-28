@@ -1,9 +1,38 @@
+import os
 import re
+import subprocess
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from db.database import SessionLocal
 from db.models import SettingChange, SystemSettings
+
+_CACHED_CODE_VERSION: Optional[str] = None
+
+
+def get_code_version(force_refresh: bool = False) -> str:
+    """Returns the running git short commit hash (or GIT_COMMIT env override), cached in-process."""
+    global _CACHED_CODE_VERSION
+    env_commit = os.environ.get("GIT_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
+    if _CACHED_CODE_VERSION is not None and not force_refresh:
+        return _CACHED_CODE_VERSION
+    try:
+        repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        ver = res.stdout.strip() if res.returncode == 0 else ""
+        _CACHED_CODE_VERSION = ver or "unknown"
+    except Exception:
+        _CACHED_CODE_VERSION = "unknown"
+    return _CACHED_CODE_VERSION
 
 DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     # Phase 1: Lot allocation & alert settings

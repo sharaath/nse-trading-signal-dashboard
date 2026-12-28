@@ -46,6 +46,7 @@ A production-grade, full-stack algorithmic trading analysis system designed for 
   * **Partial Profit Booking:** Books 40% at Target 1 and trails Stop Loss to **Breakeven** automatically. Books 30% at Target 2 and trails SL to T1.
   * **Cost & Slippage Modeling:** Accurately accounts for brokerage (₹20/order), STT (0.0625%), exchange turnover charges, and GST (18%).
 * **Risk Limits:** Configurable max daily loss cap, daily trade limits, and maximum simultaneous positions.
+* **Change & Versioning Discipline:** Any change to execution engine (`paper_trading/engine.py`), signal/filter gates (`signals/option_gates.py`), or exit/stop-loss/target logic requires bumping `strategy_version` via `POST /admin/settings` (or `update_system_setting()`, logged in `setting_changes`) **plus** committing the code change so every new alert and paper trade records both `strategy_version` and `code_version` (git commit hash). Direct edits to `system_settings` are also captured automatically by SQLite audit triggers (`source = 'direct_db'`).
 
 ---
 

@@ -37,7 +37,7 @@ from signals.market_hours import (
     resolve_execution_gate,
 )
 from config.nse_holidays import is_nse_holiday, get_nse_holiday_name
-from config.system_settings import get_system_setting_str, get_system_setting_float, get_system_setting_bool
+from config.system_settings import get_system_setting_str, get_system_setting_float, get_system_setting_bool, get_code_version
 from signals.market_structure import MarketStructureMonitor
 
 import logging
@@ -1052,6 +1052,7 @@ def run_market_scan():
                 system_mode=system_mode,
                 data_source=effective_src,
                 strategy_version=get_system_setting_str("strategy_version", "v3.2", db=db),
+                code_version=get_code_version(),
                 
                 # Detailed execution metrics
                 signal_price=sig_price,
@@ -1335,12 +1336,7 @@ def check_and_record_late_job(
     if delay > threshold_seconds:
         sched_iso = sched.astimezone(IST).isoformat()
         logger.warning(f"[LATE_JOB] Job '{job_id}' started {delay:.1f}s late (scheduled {sched_iso}).")
-        RUNTIME_TELEMETRY.record_late_job(
-            job_id=job_id,
-            delay_seconds=delay,
-            scheduled_time=sched_iso,
-            date_ist=sched.astimezone(IST).strftime("%Y-%m-%d"),
-        )
+        RUNTIME_TELEMETRY.record_late_job(job_id=job_id, delay_seconds=delay, scheduled_time=sched_iso)
         return delay
     return None
 

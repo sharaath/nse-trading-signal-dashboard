@@ -59,6 +59,7 @@ class SignalHistory(Base):
     gross_pnl = Column(Float, default=0.0)
     net_pnl = Column(Float, default=0.0)
     strategy_version = Column(String, default="v3.2")
+    code_version = Column(String, nullable=True)
     
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -103,6 +104,7 @@ class OptionMomentumHistory(Base):
     telegram_message_id = Column(Integer, nullable=True)
     telegram_message_text = Column(String, nullable=True)
     strategy_version = Column(String, default="v3.2")
+    code_version = Column(String, nullable=True)
     dte = Column(Integer, nullable=True)
     spread_pct = Column(Float, nullable=True)
     open_interest = Column(Integer, nullable=True)
@@ -208,6 +210,7 @@ class PaperTrade(Base):
     trade_events = Column(String, nullable=True)
     setup_source = Column(String, nullable=True)  # ONE_MIN_SPIKE | DAY_CHANGE_SCAN
     strategy_version = Column(String, default="v3.2")
+    code_version = Column(String, nullable=True)
     audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, PHANTOM_LIMIT_FILL, SIMULATED_DATA, OFF_HOURS_TEST, BAD_TICK_EXIT
 
     entry_time = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

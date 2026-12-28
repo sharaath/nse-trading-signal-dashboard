@@ -945,7 +945,7 @@ class OptionTradePredictor:
         parts = contract_name.split()
         symbol = parts[0] if parts else "NIFTY"
         try:
-            spot_p = float(atm_strike) if atm_strike else (24000.0 if "NIFTY" in symbol else 51000.0)
+            spot_p = float(atm_strike) if atm_strike else (24000.0 if ("NIFTY" in symbol.upper() and "BANK" not in symbol.upper()) else 51000.0)
         except Exception:
             spot_p = 24000.0
 

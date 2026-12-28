@@ -16,6 +16,7 @@ from config.system_settings import (
     get_system_setting_int,
     get_system_setting_bool,
     get_system_setting_str,
+    get_code_version,
 )
 from signals.option_chain_provider import NSEOptionChainProvider
 from signals.option_gates import (
@@ -408,6 +409,7 @@ def create_dual_paper_trades_for_alert(
     dir_code = "BUY_CALL" if history_entry.option_type == "CE" else "BUY_PUT"
     now_utc = get_current_utc_time()
     strategy_ver = getattr(history_entry, "strategy_version", None) or get_system_setting_str("strategy_version", "v3.2", db=db)
+    code_ver = getattr(history_entry, "code_version", None) or get_code_version()
     setup_src = getattr(trade_plan, "setup_source", None) or getattr(history_entry, "setup_source", None)
     ext_pct = getattr(trade_plan, "extension_pct", None)
     ext_atr = getattr(trade_plan, "extension_atr", None)
@@ -464,6 +466,7 @@ def create_dual_paper_trades_for_alert(
             extension_pct=ext_pct,
             extension_atr=ext_atr,
             strategy_version=strategy_ver,
+            code_version=code_ver,
             max_holding_time_minutes=25,
             entry_time=now_utc
         )
@@ -515,6 +518,7 @@ def create_dual_paper_trades_for_alert(
                 extension_pct=ext_pct,
                 extension_atr=ext_atr,
                 strategy_version=strategy_ver,
+                code_version=code_ver,
                 max_holding_time_minutes=timeout_mins,
                 entry_time=now_utc
             )
@@ -831,6 +835,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     setup_source=final_setup_source,
                     status="FILLED" if (trade_plan and trade_plan.plan_b is None) else "PENDING",
                     strategy_version=strategy_ver,
+                    code_version=get_code_version(),
                     dte=alert.get("dte"),
                     spread_pct=alert.get("spread_pct"),
                     open_interest=alert.get("open_interest"),

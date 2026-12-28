@@ -1097,7 +1097,7 @@ def _is_trade_excluded(t: PaperTrade, include_simulated: bool = False, strategy_
     - Optionally filters by strategy_version (e.g., 'v3', 'v3.1').
     """
     flag = t.audit_flag or ""
-    if any(bad in flag for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE")):
+    if any(bad in flag for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG")):
         return True
     src = (t.data_source or "").lower()
     if src == "test":
@@ -1164,7 +1164,7 @@ def _distinct_analytics_versions(db: Session, include_simulated: bool = False) -
         for a in db.query(OptionMomentumHistory).all()
         if getattr(a, "strategy_version", None)
         and (a.data_source or "").lower() != "test"
-        and not any(bad in (a.audit_flag or "") for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE"))
+        and not any(bad in (a.audit_flag or "") for bad in ("PHANTOM_LIMIT_FILL", "OFF_HOURS_TEST", "BAD_TICK_EXIT", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG"))
         and (include_simulated or (a.data_source or "").lower() not in ("simulated", "synthetic", "fallback", "offline"))
     }
     return sorted(versions)
