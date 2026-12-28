@@ -314,6 +314,81 @@ def test_daily_1545_v3_summary_only_counts_v3(test_db):
         assert mock_tg.call_count == 1
 
 
+def test_daily_summary_includes_version_days_ce_pe_and_nifty_move(test_db):
+    from datetime import date
+    import pandas as pd
+    from worker.daily_summary import compute_nifty_day_move_pct
+
+    d1_utc = datetime(2026, 12, 18, 4, 30, 0, tzinfo=timezone.utc)  # 10:00 IST
+    d2_utc = datetime(2026, 12, 22, 5, 0, 0, tzinfo=timezone.utc)   # 10:30 IST
+    d3_utc = datetime(2026, 12, 23, 5, 0, 0, tzinfo=timezone.utc)   # 10:30 IST (future vs d2 target)
+
+    test_db.add_all([
+        PaperTrade(
+            symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25500 CE",
+            qty=65, initial_qty=65, entry_price=200.0, stop_loss=185.0,
+            status="CLOSED", data_source="live", strategy_version="v3.5",
+            net_pnl=500.0, entry_time=d1_utc, exit_time=d1_utc + timedelta(minutes=10),
+        ),
+        PaperTrade(
+            symbol="^NSEI", direction="BUY_PUT", option_contract="NIFTY 25500 PE",
+            qty=65, initial_qty=65, entry_price=150.0, stop_loss=135.0,
+            status="CLOSED", data_source="live", strategy_version="v3.5",
+            net_pnl=-300.0, entry_time=d2_utc, exit_time=d2_utc + timedelta(minutes=10),
+        ),
+        PaperTrade(
+            symbol="^NSEI", direction="BUY_PUT", option_contract="NIFTY 25450 PE",
+            qty=65, initial_qty=65, entry_price=140.0, stop_loss=125.0,
+            status="CLOSED", data_source="live", strategy_version="v3.5",
+            net_pnl=400.0, entry_time=d2_utc + timedelta(minutes=20), exit_time=d2_utc + timedelta(minutes=30),
+        ),
+        # Audit-flagged row on another day must NOT count
+        PaperTrade(
+            symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25600 CE",
+            qty=65, initial_qty=65, entry_price=100.0, stop_loss=90.0,
+            status="CLOSED", data_source="live", strategy_version="v3.5", audit_flag="DATA_GAP_BLIND",
+            net_pnl=100.0, entry_time=datetime(2026, 12, 17, 5, 0, 0, tzinfo=timezone.utc),
+        ),
+        # Future day row must NOT count when generating summary for 2026-12-22
+        PaperTrade(
+            symbol="^NSEI", direction="BUY_CALL", option_contract="NIFTY 25300 CE",
+            qty=65, initial_qty=65, entry_price=110.0, stop_loss=95.0,
+            status="CLOSED", data_source="live", strategy_version="v3.5",
+            net_pnl=200.0, entry_time=d3_utc, exit_time=d3_utc + timedelta(minutes=10),
+        ),
+    ])
+    test_db.commit()
+
+    idx = pd.DatetimeIndex([
+        datetime(2026, 12, 18, 9, 15, tzinfo=IST),
+        datetime(2026, 12, 22, 9, 15, tzinfo=IST),
+        datetime(2026, 12, 22, 15, 15, tzinfo=IST),
+        datetime(2026, 12, 23, 9, 15, tzinfo=IST),
+    ])
+    nifty_df = pd.DataFrame(
+        {"Open": [25400.0, 25500.0, 25300.0, 25200.0], "Close": [25450.0, 25400.0, 25245.0, 25150.0]},
+        index=idx,
+    )
+    fake_prov = type("FakeNiftyProv", (), {"get_history": lambda self, *a, **k: nifty_df})()
+    move_pct = compute_nifty_day_move_pct(date(2026, 12, 22), provider=fake_prov)
+    assert move_pct == pytest.approx(-1.0)  # (25245 - 25500) / 25500 * 100 = -1.00%
+
+    msg, metrics = build_daily_v3_summary(
+        test_db,
+        target_date_ist=date(2026, 12, 22),
+        strategy_version="v3.5",
+        runtime_errors=0,
+        nifty_open_close_pct=move_pct,
+    )
+    assert metrics["distinct_trading_days"] == 2
+    assert metrics["version_ce_trades"] == 1
+    assert metrics["version_pe_trades"] == 2
+    assert metrics["nifty_open_close_pct"] == pytest.approx(-1.0)
+    assert "Distinct Trading Days (v3.5):* `2`" in msg
+    assert "Version CE / PE Trades:* `1` / `2`" in msg
+    assert "NIFTY Open→Close:* `-1.00%`" in msg
+
+
 def test_cross_process_shared_db_rate_limiter_and_ml_gate(tmp_path):
     """
     Simulates 3 independent OS processes (worker, api, bot) sharing one database URL

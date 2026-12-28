@@ -33,6 +33,7 @@ from signals.market_hours import (
     get_current_utc_time,
     resolve_execution_gate,
 )
+from config.nse_holidays import is_nse_holiday, get_nse_holiday_name
 from signals.providers import get_data_provider
 from signals.engine import calculate_adx
 from signals.ict_smc import detect_liquidity_levels, check_liquidity_sweep, detect_swings, detect_mss_choch
@@ -526,7 +527,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
         now_ist=ist_now
     )
     if not mkt_allowed:
-        logger.info(f"Option scan blocked ({gate_reason}). Alerts and paper trades require 09:15-15:30 IST.")
+        logger.info(f"market closed ({gate_reason}). Option scan, alerts and paper trades blocked.")
         return
 
     db = SessionLocal()
@@ -544,7 +545,9 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
             skip_midday_chop=skip_midday,
         ):
             if ist_now.weekday() >= 5:
-                logger.info(f"Weekend ({ist_now.strftime('%A')}). Option momentum scan skipped.")
+                logger.info(f"market closed — weekend ({ist_now.strftime('%A')}). Option momentum scan skipped.")
+            elif is_nse_holiday(ist_now.date()):
+                logger.info(f"market closed — NSE holiday ({get_nse_holiday_name(ist_now.date())}). Option momentum scan skipped.")
             elif ist_now.hour * 60 + ist_now.minute < (9 * 60 + 30):
                 logger.info(f"Opening range settling ({ist_now.strftime('%H:%M:%S IST')} < 09:30). Signal generation paused.")
             elif ist_now.hour * 60 + ist_now.minute > (14 * 60 + 30):

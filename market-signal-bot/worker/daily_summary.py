@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from db.database import SessionLocal
 from db.models import OptionMomentumHistory, PaperTrade, SystemSettings, UserSubscription
 from config.system_settings import get_system_setting_str
-from signals.market_hours import IST, get_current_ist_time
+from signals.market_hours import IST, get_current_ist_time, get_market_closed_reason, is_trading_day
 from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
 from worker.option_scanner import send_telegram_alert
 
@@ -22,11 +22,39 @@ def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> bool:
     flag = audit_flag or ""
-    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND")):
+    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE")):
         return False
     if (data_source or "").lower() in ("simulated", "synthetic", "test", "fallback", "offline"):
         return False
     return True
+
+
+def compute_nifty_day_move_pct(target_date_ist: date, provider: Any = None) -> Optional[float]:
+    """Computes NIFTY open-to-close % move for `target_date_ist` from 15m candles (None if unavailable)."""
+    try:
+        if provider is None:
+            from signals.providers import get_data_provider
+            provider = get_data_provider()
+        df = provider.get_history("^NSEI", interval="15m", period="5d")
+        if df is None or df.empty:
+            return None
+        idx = df.index
+        if getattr(idx, "tz", None) is None:
+            idx_ist = idx.tz_localize(timezone.utc).tz_convert(IST)
+        else:
+            idx_ist = idx.tz_convert(IST)
+        mask = [ts.date() == target_date_ist for ts in idx_ist]
+        day_df = df.loc[mask]
+        if day_df.empty:
+            return None
+        open_p = float(day_df["Open"].iloc[0])
+        close_p = float(day_df["Close"].iloc[-1])
+        if open_p <= 0:
+            return None
+        return round(((close_p - open_p) / open_p) * 100.0, 2)
+    except Exception as ex:
+        logger.warning(f"Could not compute NIFTY open-to-close move for {target_date_ist}: {ex}")
+        return None
 
 
 def build_daily_v3_summary(
@@ -37,6 +65,7 @@ def build_daily_v3_summary(
     outage_count: Optional[int] = None,
     outage_seconds: Optional[float] = None,
     late_jobs: Optional[int] = None,
+    nifty_open_close_pct: Optional[float] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Computes the daily 15:45 IST summary strictly for `strategy_version` ('v3'):
@@ -61,10 +90,22 @@ def build_daily_v3_summary(
         PaperTrade.strategy_version == strategy_version
     ).all()
     today_trades = []
+    version_trading_days = set()
+    version_ce_trades = 0
+    version_pe_trades = 0
     for t in all_trades:
         if not _is_clean_v3_row(t.audit_flag, t.data_source):
             continue
         t_ref = _to_utc(t.exit_time) or _to_utc(t.entry_time)
+        t_entry = _to_utc(t.entry_time) or t_ref
+        if t.status in ("ACTIVE", "CLOSED") and t_entry and t_entry.astimezone(IST) < day_end_ist:
+            version_trading_days.add(t_entry.astimezone(IST).date())
+            dir_u = str(getattr(t, "direction", "") or "").upper()
+            con_u = str(getattr(t, "option_contract", "") or "").upper()
+            if "CALL" in dir_u or con_u.endswith("CE"):
+                version_ce_trades += 1
+            elif "PUT" in dir_u or con_u.endswith("PE"):
+                version_pe_trades += 1
         if t_ref and day_start_ist <= t_ref.astimezone(IST) < day_end_ist:
             today_trades.append(t)
 
@@ -106,6 +147,9 @@ def build_daily_v3_summary(
             "net_pnl": src_pnl,
         }
 
+    nifty_pct_val = round(float(nifty_open_close_pct), 2) if nifty_open_close_pct is not None else None
+    nifty_pct_str = f"{nifty_pct_val:+.2f}%" if nifty_pct_val is not None else "N/A"
+
     metrics = {
         "date_ist": date_str,
         "strategy_version": strategy_version,
@@ -121,6 +165,10 @@ def build_daily_v3_summary(
         "outage_duration": outage_dur_str,
         "late_jobs": late_job_count,
         "errors": errors,
+        "distinct_trading_days": len(version_trading_days),
+        "version_ce_trades": version_ce_trades,
+        "version_pe_trades": version_pe_trades,
+        "nifty_open_close_pct": nifty_pct_val,
         "setup_sources": setup_sources,
     }
 
@@ -136,6 +184,9 @@ def build_daily_v3_summary(
         f"• *Feed Outages (>2m):* `{metrics['outages']}` ({metrics['outage_duration']})",
         f"• *Late Jobs (>20s):* `{metrics['late_jobs']}`",
         f"• *Errors:* `{metrics['errors']}`",
+        f"• *Distinct Trading Days ({strategy_version}):* `{metrics['distinct_trading_days']}`",
+        f"• *Version CE / PE Trades:* `{metrics['version_ce_trades']}` / `{metrics['version_pe_trades']}`",
+        f"• *NIFTY Open→Close:* `{nifty_pct_str}`",
     ]
     if setup_sources:
         msg_lines.append("")
@@ -152,6 +203,7 @@ def run_daily_v3_summary_job(
     db: Optional[Session] = None,
     target_date_ist: Optional[date] = None,
     strategy_version: Optional[str] = None,
+    nifty_open_close_pct: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Builds and dispatches the 15:45 IST active-version daily Telegram summary."""
     owns_db = db is None
@@ -159,7 +211,26 @@ def run_daily_v3_summary_job(
         db = SessionLocal()
     try:
         active_ver = strategy_version or get_system_setting_str("strategy_version", "v3.2", db=db)
-        msg, metrics = build_daily_v3_summary(db, target_date_ist=target_date_ist, strategy_version=active_ver)
+        ref_date = target_date_ist or get_current_ist_time().date()
+        ref_dt_ist = datetime(ref_date.year, ref_date.month, ref_date.day, 15, 45, tzinfo=IST)
+        if not is_trading_day(ref_dt_ist):
+            closed_reason = get_market_closed_reason(ref_dt_ist) or "non-trading day"
+            date_str = ref_date.strftime("%Y-%m-%d")
+            logger.info(f"[DAILY_SUMMARY_V3] market closed on {date_str} ({closed_reason}); skipping 15:45 summary.")
+            return {
+                "date_ist": date_str,
+                "strategy_version": active_ver,
+                "skipped": True,
+                "reason": f"market closed ({closed_reason})",
+                "dispatched_count": 0,
+            }
+        move_pct = nifty_open_close_pct if nifty_open_close_pct is not None else compute_nifty_day_move_pct(ref_date)
+        msg, metrics = build_daily_v3_summary(
+            db,
+            target_date_ist=ref_date,
+            strategy_version=active_ver,
+            nifty_open_close_pct=move_pct,
+        )
 
         chat_ids = [s.chat_id for s in db.query(UserSubscription).filter(UserSubscription.is_active == True).all()]
         set_chat = db.query(SystemSettings).filter(SystemSettings.key == "telegram_chat_id").first()

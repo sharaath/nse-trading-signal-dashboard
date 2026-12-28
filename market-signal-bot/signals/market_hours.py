@@ -2,8 +2,32 @@ import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Optional
+from config.nse_holidays import get_nse_holiday_name, is_nse_holiday, is_nse_trading_day
 
 IST = ZoneInfo("Asia/Kolkata")
+
+
+def get_market_closed_reason(as_of: Optional[datetime] = None) -> Optional[str]:
+    """Returns a human-readable closed reason on weekends or NSE holidays, else None."""
+    ist_now = (
+        as_of if (as_of and as_of.tzinfo and str(as_of.tzinfo) == "Asia/Kolkata")
+        else (as_of.astimezone(IST) if as_of else get_current_ist_time())
+    )
+    if ist_now.weekday() >= 5:
+        return f"weekend ({ist_now.strftime('%A')})"
+    holiday_name = get_nse_holiday_name(ist_now.date())
+    if holiday_name:
+        return f"NSE holiday ({holiday_name})"
+    return None
+
+
+def is_trading_day(as_of: Optional[datetime] = None) -> bool:
+    """Returns True only on Mon-Fri non-holiday NSE trading days (IST)."""
+    ist_now = (
+        as_of if (as_of and as_of.tzinfo and str(as_of.tzinfo) == "Asia/Kolkata")
+        else (as_of.astimezone(IST) if as_of else get_current_ist_time())
+    )
+    return is_nse_trading_day(ist_now.date())
 
 def get_current_ist_time() -> datetime:
     """
@@ -34,6 +58,7 @@ def is_market_open(check_force: bool = True) -> bool:
     """
     Checks if Indian Equity Markets (NSE/BSE) are currently open:
     - Monday through Friday (weekday < 5)
+    - Not an NSE trading holiday (see config/nse_holidays.py)
     - 09:15 to 15:30 IST
     If check_force is True and FORCE_SCAN=true in env, returns True (for offline debugging/tests).
     """
@@ -41,7 +66,7 @@ def is_market_open(check_force: bool = True) -> bool:
         return True
 
     ist_now = get_current_ist_time()
-    if ist_now.weekday() >= 5:  # Saturday or Sunday
+    if ist_now.weekday() >= 5 or is_nse_holiday(ist_now.date()):
         return False
 
     market_start = ist_now.replace(hour=9, minute=15, second=0, microsecond=0)
@@ -78,8 +103,10 @@ def resolve_execution_gate(
         now_ist if (now_ist and now_ist.tzinfo and str(now_ist.tzinfo) == "Asia/Kolkata")
         else (now_ist.astimezone(IST) if now_ist else get_current_ist_time())
     )
+    holiday_name = get_nse_holiday_name(ref_ist.date())
     in_hours = (
         ref_ist.weekday() < 5
+        and holiday_name is None
         and (ref_ist.replace(hour=9, minute=15, second=0, microsecond=0)
              <= ref_ist
              <= ref_ist.replace(hour=15, minute=30, second=0, microsecond=0))
@@ -89,6 +116,9 @@ def resolve_execution_gate(
 
     if explicit_test_flag or is_explicit_test_override():
         return True, "test", "OUTSIDE_MARKET_HOURS_TEST_OVERRIDE"
+
+    if holiday_name:
+        return False, data_source, f"MARKET_CLOSED_HOLIDAY ({ref_ist.strftime('%Y-%m-%d')} - {holiday_name})"
 
     return False, data_source, f"OUTSIDE_MARKET_HOURS ({ref_ist.strftime('%Y-%m-%d %H:%M IST')})"
 
@@ -105,7 +135,7 @@ def is_signal_allowed_hours(as_of: Optional[datetime] = None, check_force: bool 
         return True
 
     ist_now = as_of if (as_of and as_of.tzinfo and str(as_of.tzinfo) == "Asia/Kolkata") else (as_of.astimezone(IST) if as_of else get_current_ist_time())
-    if ist_now.weekday() >= 5:  # Saturday or Sunday
+    if ist_now.weekday() >= 5 or is_nse_holiday(ist_now.date()):
         return False
 
     hour_min = ist_now.hour * 60 + ist_now.minute

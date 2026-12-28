@@ -13,7 +13,8 @@ from worker.option_scanner import send_telegram_alert, edit_telegram_alert
 from signals.providers import get_data_provider
 from signals.providers.realtime_provider import GLOBAL_MARKET_CACHE
 from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
-from signals.market_hours import get_current_utc_time, IST
+from signals.market_hours import get_current_utc_time, get_market_closed_reason, is_trading_day, IST
+from config.nse_holidays import is_nse_trading_day
 from signals.price_sanity import TickSanityChecker
 from signals.engine import calculate_wilder_atr
 from config.system_settings import get_system_setting_int, get_system_setting_float
@@ -31,10 +32,11 @@ class PaperTradingManager:
             self._chain_provider = NSEOptionChainProvider()
         return self._chain_provider
 
-    def reconcile_orphan_trades(self, db: Session):
+    def reconcile_orphan_trades(self, db: Session, provider: Any = None):
         """
         Startup reconciliation hook: safely closes orphan trades from previous sessions,
-        cleans up expired active positions following a worker restart, and prunes stale snapshots.
+        expires stale pending orders, and prunes stale snapshots.
+        Never closes carried-over trades using next-day pre-open prices or pre-open timestamps.
         """
         from signals.option_momentum import cleanup_stale_contract_snapshots
         try:
@@ -43,26 +45,157 @@ class PaperTradingManager:
             logger.warning(f"Snapshot cleanup warning during reconciliation: {ex}")
 
         active_trades = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").all()
-        if not active_trades:
+        pending_trades = db.query(PaperTrade).filter(PaperTrade.status == "PENDING").all()
+        if not active_trades and not pending_trades:
             return
 
         now_utc = get_current_utc_time()
         today_ist_date = now_utc.astimezone(IST).date()
+
+        def _entry_ist_date(t: PaperTrade):
+            if t.entry_time:
+                entry_utc = t.entry_time.replace(tzinfo=timezone.utc) if t.entry_time.tzinfo is None else t.entry_time.astimezone(timezone.utc)
+                return entry_utc.astimezone(IST).date()
+            return today_ist_date
+
+        def _day_eod_utc(d) -> datetime:
+            return datetime(d.year, d.month, d.day, 15, 25, 0, tzinfo=IST).astimezone(timezone.utc)
+
         for trade in active_trades:
-            if trade.entry_time:
-                entry_utc = trade.entry_time.replace(tzinfo=timezone.utc) if trade.entry_time.tzinfo is None else trade.entry_time.astimezone(timezone.utc)
-                trade_entry_date = entry_utc.astimezone(IST).date()
-            else:
-                trade_entry_date = today_ist_date
-            # 1. Close trades from previous IST trading days (EOD auto-squareoff)
+            trade_entry_date = _entry_ist_date(trade)
+            if trade_entry_date >= today_ist_date:
+                continue
+
+            close_px = float(trade.current_price or trade.entry_price)
+            close_ts = _day_eod_utc(trade_entry_date)
+            used_candle = False
+
+            if not is_nse_trading_day(trade_entry_date):
+                trade.audit_flag = self._append_audit_flag(trade.audit_flag, "HOLIDAY_TRADE")
+            elif provider is not None and (trade.data_source or "live").lower() == "live" and hasattr(provider, "get_option_candles_for_contract"):
+                try:
+                    sym_clean = "BANKNIFTY" if "BANK" in (trade.symbol or "").upper() else ("NIFTY" if "NIFTY" in (trade.symbol or "").upper() else (trade.symbol or "NIFTY"))
+                    days_back = max(1, (today_ist_date - trade_entry_date).days + 1)
+                    candles = provider.get_option_candles_for_contract(
+                        trade.option_contract, symbol=sym_clean, interval="1m", lookback_minutes=days_back * 24 * 60
+                    )
+                    if candles is not None and not candles.empty:
+                        day_bars = []
+                        for idx_ts, row in candles.iterrows():
+                            dt_py = idx_ts.to_pydatetime() if hasattr(idx_ts, "to_pydatetime") else idx_ts
+                            dt_ist = dt_py.replace(tzinfo=IST) if dt_py.tzinfo is None else dt_py.astimezone(IST)
+                            mins = dt_ist.hour * 60 + dt_ist.minute
+                            if dt_ist.date() == trade_entry_date and (9 * 60 + 15) <= mins <= (15 * 60 + 30):
+                                day_bars.append((dt_ist.astimezone(timezone.utc), float(row["Close"])))
+                        if day_bars:
+                            day_bars.sort(key=lambda x: x[0])
+                            close_ts, close_px = day_bars[-1]
+                            used_candle = True
+                except Exception as ex:
+                    logger.warning(f"Orphan EOD candle fetch failed for {trade.option_contract}: {ex}")
+
+            if is_nse_trading_day(trade_entry_date) and not used_candle and (trade.data_source or "live").lower() == "live":
+                trade.audit_flag = self._append_audit_flag(trade.audit_flag, "DATA_GAP_BLIND")
+                self._append_trade_event(trade, {
+                    "event": "ORPHAN_EOD_FALLBACK_NO_CANDLE",
+                    "entry_date_ist": trade_entry_date.isoformat(),
+                    "exit_time_capped_utc": close_ts.isoformat(),
+                    "fallback_price": close_px,
+                })
+
+            if trade.qty > 0:
+                self._apply_slice_costs_and_pnl(trade, close_px, trade.qty)
+            self._finalize_trade_close(trade, "EOD_SQUAREOFF", close_px, close_ts)
+            logger.warning(
+                f"Reconciled orphan trade {trade.option_contract} from {trade_entry_date} "
+                f"(EOD Squareoff @ ₹{close_px:.2f}, exit_time={close_ts.astimezone(IST).isoformat()}, candle={used_candle})."
+            )
+
+        for p_trade in pending_trades:
+            trade_entry_date = _entry_ist_date(p_trade)
             if trade_entry_date < today_ist_date:
-                trade.status = "CLOSED"
-                trade.exit_reason = "EOD_SQUAREOFF"
-                trade.exit_time = now_utc
-                trade.exit_price = trade.current_price or trade.entry_price
-                trade.pnl = round((trade.exit_price - trade.entry_price) * trade.qty, 2)
-                logger.warning(f"Reconciled orphan trade {trade.option_contract} (EOD Squareoff).")
+                p_trade.status = "EXPIRED"
+                p_trade.exit_reason = "EOD_EXPIRED"
+                p_trade.exit_time = _day_eod_utc(trade_entry_date)
+                logger.warning(f"Expired stale pending trade {p_trade.option_contract} from {trade_entry_date}.")
+
         db.commit()
+
+    def run_eod_squareoff(
+        self,
+        db: Session,
+        now_utc: Optional[datetime] = None,
+        notify_fn: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Scheduled end-of-day square-off (15:25 IST on real NSE trading days).
+        Closes all ACTIVE paper trades and expires all PENDING limit orders so nothing
+        carries over to the next session. Refuses to run on weekends/holidays or before 15:15 IST.
+        """
+        ref_utc = now_utc or get_current_utc_time()
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+        now_ist = ref_utc.astimezone(IST)
+        if not is_trading_day(now_ist):
+            reason = get_market_closed_reason(now_ist) or "non-trading day"
+            logger.info(f"[EOD_SQUAREOFF] market closed ({reason}); skipping.")
+            return {"skipped": True, "reason": f"market closed ({reason})", "closed_count": 0, "expired_count": 0}
+
+        minutes = now_ist.hour * 60 + now_ist.minute
+        if minutes < 15 * 60 + 15:
+            logger.warning(f"[EOD_SQUAREOFF] Refusing to square off before 15:15 IST ({now_ist.strftime('%H:%M IST')}).")
+            return {"skipped": True, "reason": "before_eod_window", "closed_count": 0, "expired_count": 0}
+
+        eod_cap_utc = now_ist.replace(hour=15, minute=30, second=0, microsecond=0).astimezone(timezone.utc)
+        close_ts = min(ref_utc, eod_cap_utc)
+
+        active_trades = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").all()
+        pending_trades = db.query(PaperTrade).filter(PaperTrade.status == "PENDING").all()
+        if not active_trades and not pending_trades:
+            return {"skipped": False, "closed_count": 0, "expired_count": 0}
+
+        chain_cache: Dict[str, Dict[str, Any]] = {}
+        closed_count = 0
+        for trade in active_trades:
+            close_px = float(trade.current_price or trade.entry_price)
+            if minutes < 15 * 60 + 30:
+                try:
+                    sym_clean = "BANKNIFTY" if "BANK" in (trade.symbol or "").upper() else ("NIFTY" if "NIFTY" in (trade.symbol or "").upper() else trade.symbol)
+                    if sym_clean not in chain_cache:
+                        chain_cache[sym_clean] = self.chain_provider.get_full_chain(sym_clean)
+                    chain = chain_cache[sym_clean]
+                    if self._chain_usable(trade, chain):
+                        digits = [int(p) for p in (trade.option_contract or "").replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
+                        strike_num = digits[0] if digits else 0
+                        opt_type = "CE" if "CALL" in (trade.direction or "") else "PE"
+                        for contract in chain.get("chain", []):
+                            if contract["strike"] == strike_num:
+                                ltp = float(contract["ce_ltp"] if opt_type == "CE" else contract["pe_ltp"] or 0.0)
+                                if ltp > 0.05:
+                                    close_px = ltp
+                                break
+                except Exception as ex:
+                    logger.warning(f"[EOD_SQUAREOFF] Live quote lookup failed for {trade.option_contract}: {ex}")
+
+            if trade.qty > 0:
+                self._apply_slice_costs_and_pnl(trade, close_px, trade.qty)
+            self._finalize_trade_close(trade, "EOD_SQUAREOFF", close_px, close_ts)
+            closed_count += 1
+            if notify_fn:
+                try:
+                    notify_fn(f"⏱️ EOD_SQUAREOFF ({trade.plan_type}) `{trade.option_contract}` @ ₹{close_px:.2f} | Net: ₹{trade.net_pnl:,.2f}")
+                except Exception:
+                    pass
+
+        expired_count = 0
+        for p_trade in pending_trades:
+            p_trade.status = "EXPIRED"
+            p_trade.exit_reason = "EOD_EXPIRED"
+            p_trade.exit_time = close_ts
+            expired_count += 1
+
+        db.commit()
+        return {"skipped": False, "closed_count": closed_count, "expired_count": expired_count}
 
     def update_active_trades(self, db: Session):
         """
@@ -73,6 +206,13 @@ class PaperTradingManager:
         - Target 3 (Remaining 30% initial_qty) -> Closes position.
         Trails Stop Loss continuously using underlying spot ATR boundaries.
         """
+        # NSE/BSE real trading-day session only (excludes weekends, NSE holidays, pre-open & post-close)
+        now_ist = get_current_utc_time().astimezone(IST)
+        minutes = now_ist.hour * 60 + now_ist.minute
+        if not is_trading_day(now_ist) or not (9 * 60 + 15 <= minutes < 15 * 60 + 30):
+            return
+        is_eod = minutes >= 15 * 60 + 25
+
         active_trades = db.query(PaperTrade).filter(PaperTrade.status == "ACTIVE").all()
         pending_trades = db.query(PaperTrade).filter(PaperTrade.status == "PENDING").all()
         if not active_trades and not pending_trades:
@@ -139,12 +279,21 @@ class PaperTradingManager:
 
         provider = get_data_provider()
 
+        for t in active_trades + pending_trades:
+            sym = (t.symbol or "").upper()
+            key = "BANKNIFTY" if "BANK" in sym else ("SENSEX" if ("SENSEX" in sym or "BSESN" in sym) else "NIFTY")
+            held = [int(x) for x in (t.option_contract or "").split() if x.isdigit() and int(x) >= 1000]
+            if held:
+                NSEOptionChainProvider._watched_strikes.setdefault(key, set()).add(held[0])
+
         # Check and process PENDING limit orders (Plan B)
         for p_trade in pending_trades:
             try:
                 now_u = get_current_utc_time()
-                sym_clean = "NIFTY" if "NIFTY" in p_trade.symbol.upper() else ("BANKNIFTY" if "BANK" in p_trade.symbol.upper() else p_trade.symbol)
+                sym_clean = "BANKNIFTY" if "BANK" in p_trade.symbol.upper() else ("NIFTY" if "NIFTY" in p_trade.symbol.upper() else p_trade.symbol)
                 chain = _get_chain_cached(sym_clean)
+                if not self._chain_usable(p_trade, chain):
+                    continue
                 digits = [int(p) for p in p_trade.option_contract.replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
                 strike_num = digits[0] if digits else 24000
                 opt_type = "CE" if "CALL" in p_trade.direction else "PE"
@@ -186,7 +335,7 @@ class PaperTradingManager:
         for trade in active_trades:
             try:
                 now_utc = get_current_utc_time()
-                sym_clean = "NIFTY" if "NIFTY" in trade.symbol.upper() else ("BANKNIFTY" if "BANK" in trade.symbol.upper() else trade.symbol)
+                sym_clean = "BANKNIFTY" if "BANK" in trade.symbol.upper() else ("NIFTY" if "NIFTY" in trade.symbol.upper() else trade.symbol)
                 digits = [int(p) for p in trade.option_contract.replace("CE", "").replace("PE", "").split() if p.isdigit() and int(p) >= 1000]
                 strike_num = digits[0] if digits else 24000
                 opt_type = "CE" if "CALL" in trade.direction else "PE"
@@ -233,6 +382,8 @@ class PaperTradingManager:
 
                     # 2. Fetch live option chain & contract price (shared per-tick symbol cache)
                     chain = _get_chain_cached(sym_clean)
+                    if not self._chain_usable(trade, chain):
+                        continue
                     for contract in chain.get("chain", []):
                         if contract["strike"] == strike_num:
                             option_ltp = contract["ce_ltp"] if opt_type == "CE" else contract["pe_ltp"]
@@ -241,6 +392,9 @@ class PaperTradingManager:
                             break
 
                     if option_ltp <= 0.0:
+                        if (trade.data_source or "live").lower() == "live":
+                            logger.warning(f"No live price for {trade.option_contract}; skipping tick")
+                            continue
                         from signals.greeks import calculate_black_scholes_price
                         option_ltp = calculate_black_scholes_price(spot_price, strike_num, 3.0/365.0, 0.07, 0.15, opt_type)
                         exit_bid = option_ltp - 0.5
@@ -286,10 +440,11 @@ class PaperTradingManager:
                     atr=atr,
                     current_time=now_utc,
                     option_delta=option_delta,
-                    spot_entry_price=float(spot_df.iloc[0]["Close"]) if not spot_df.empty else None,
+                    spot_entry_price=self._spot_at(spot_df, trade.entry_time),
                     slippage_pct=trade.slippage_pct or 0.5,
                     exit_bid=exit_bid,
-                    max_hold_mins=trade.max_holding_time_minutes
+                    max_hold_mins=trade.max_holding_time_minutes,
+                    is_eod=is_eod
                 )
                 db.commit()
 
@@ -355,6 +510,30 @@ class PaperTradingManager:
             except Exception as e:
                 logger.error(f"Error updating paper trade {trade.id}: {e}")
                 RUNTIME_TELEMETRY.record_error("PaperTradingMonitor", f"Trade {trade.id}: {e}")
+
+    @staticmethod
+    def _chain_usable(trade: PaperTrade, chain: Dict[str, Any]) -> bool:
+        """A live trade must never be priced from simulated or fallback data."""
+        if (trade.data_source or "live").lower() != "live":
+            return True
+        src = str((chain or {}).get("data_source", "live")).lower()
+        return src not in ("simulated", "synthetic", "fallback", "offline", "unavailable")
+
+    @staticmethod
+    def _spot_at(spot_df: Any, when: Optional[datetime]) -> Optional[float]:
+        """Spot close of the last candle at or before `when`; None if unknown."""
+        if spot_df is None or spot_df.empty or when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        found = None
+        for ts, row in spot_df.iterrows():
+            dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else ts
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            if dt <= when:
+                found = float(row["Close"])
+        return found
 
     def assess_live_feed_staleness(
         self,
@@ -552,7 +731,7 @@ class PaperTradingManager:
             db.commit()
             return "SKIPPED"
 
-        sym_clean = "NIFTY" if "NIFTY" in (trade.symbol or "").upper() else ("BANKNIFTY" if "BANK" in (trade.symbol or "").upper() else (trade.symbol or "NIFTY"))
+        sym_clean = "BANKNIFTY" if "BANK" in (trade.symbol or "").upper() else ("NIFTY" if "NIFTY" in (trade.symbol or "").upper() else (trade.symbol or "NIFTY"))
         lookback_mins = max(30, int(((gap_end_utc - gap_start_utc).total_seconds() / 60.0) + 15))
         candles = None
         try:
@@ -980,10 +1159,12 @@ class PaperTradingManager:
             )
             if not trade.partial_exit_1:
                 trade.outcome_status = "SL_HIT"
-            exit_evt = _execute_slice(trade.stop_loss, trade.qty, reason)
+            # Live tick: a price that gapped through the stop fills at the market, not the stop
+            stop_px = option_ltp if option_low is None else trade.stop_loss
+            exit_evt = _execute_slice(stop_px, trade.qty, reason)
             fill_p = float(exit_evt.get("fill_price", orig_sl))
             trade.slippage_r = round((fill_p - orig_sl) / risk_pts, 4) if risk_pts > 0 else 0.0
-            _finalize_close(reason, trade.stop_loss)
+            _finalize_close(reason, stop_px)
             return events
 
         # 4. Target 1 Check (Book 40% initial_qty, Move SL to Break-even)
@@ -1022,13 +1203,13 @@ class PaperTradingManager:
                 spot_trailing_stop = spot_price - 2.0 * atr
                 if spot_trailing_stop > ref_spot:
                     projected_sl = trade.entry_price + abs(option_delta) * (spot_trailing_stop - ref_spot)
-                    if projected_sl > trade.stop_loss:
+                    if trade.stop_loss < projected_sl < option_ltp:
                         trade.stop_loss = round(projected_sl, 2)
             else:
                 spot_trailing_stop = spot_price + 2.0 * atr
                 if spot_trailing_stop < ref_spot:
                     projected_sl = trade.entry_price + abs(option_delta) * (ref_spot - spot_trailing_stop)
-                    if projected_sl > trade.stop_loss:
+                    if trade.stop_loss < projected_sl < option_ltp:
                         trade.stop_loss = round(projected_sl, 2)
 
         # 8. Structure-Based & Extended Holding Time Window (15 - 30 minutes)

@@ -31,9 +31,12 @@ from signals.market_hours import (
     is_market_open,
     is_market_hours,
     is_signal_allowed_hours,
+    is_trading_day,
+    get_market_closed_reason,
     get_current_ist_time,
     resolve_execution_gate,
 )
+from config.nse_holidays import is_nse_holiday, get_nse_holiday_name
 from config.system_settings import get_system_setting_str, get_system_setting_float, get_system_setting_bool
 from signals.market_structure import MarketStructureMonitor
 
@@ -623,8 +626,9 @@ def run_market_scan():
     utc_now = ist_now.astimezone(timezone.utc)
     
     if not is_market_open():
-        if ist_now.weekday() >= 5:
-            print(f"Weekend ({ist_now.strftime('%A')}). Scanning skipped.")
+        closed_reason = get_market_closed_reason(ist_now)
+        if closed_reason:
+            print(f"market closed ({closed_reason}). Scanning skipped.")
         else:
             print(f"Outside market hours ({ist_now.strftime('%H:%M:%S IST')}). Scanning skipped.")
         return
@@ -1138,6 +1142,18 @@ def run_market_scan():
                 
     db.close()
 
+_LAST_MONITOR_CLOSED_LOG_DATE: Optional[str] = None
+
+def _log_market_closed_once_per_day(job_name: str, ist_now: datetime) -> None:
+    global _LAST_MONITOR_CLOSED_LOG_DATE
+    closed_reason = get_market_closed_reason(ist_now)
+    if not closed_reason:
+        return
+    day_key = f"{job_name}:{ist_now.strftime('%Y-%m-%d')}"
+    if _LAST_MONITOR_CLOSED_LOG_DATE != day_key:
+        _LAST_MONITOR_CLOSED_LOG_DATE = day_key
+        logger.info(f"[{job_name}] market closed ({closed_reason}).")
+
 def monitor_active_trades_tick():
     """
     High-frequency monitor (every 3 seconds) for open paper positions.
@@ -1145,6 +1161,7 @@ def monitor_active_trades_tick():
     without waiting for the 1-minute candle interval.
     """
     if not is_market_open():
+        _log_market_closed_once_per_day("monitor_active_trades_tick", get_current_ist_time())
         return
 
     db = SessionLocal()
@@ -1166,6 +1183,9 @@ def run_market_structure_scan():
     or resistance breakouts and dispatches 'DO NOT BUY' warnings to Telegram.
     """
     if not is_market_open():
+        closed_reason = get_market_closed_reason(get_current_ist_time())
+        if closed_reason:
+            logger.info(f"[run_market_structure_scan] market closed ({closed_reason}).")
         return
 
     provider = get_data_provider()
@@ -1315,7 +1335,12 @@ def check_and_record_late_job(
     if delay > threshold_seconds:
         sched_iso = sched.astimezone(IST).isoformat()
         logger.warning(f"[LATE_JOB] Job '{job_id}' started {delay:.1f}s late (scheduled {sched_iso}).")
-        RUNTIME_TELEMETRY.record_late_job(job_id=job_id, delay_seconds=delay, scheduled_time=sched_iso)
+        RUNTIME_TELEMETRY.record_late_job(
+            job_id=job_id,
+            delay_seconds=delay,
+            scheduled_time=sched_iso,
+            date_ist=sched.astimezone(IST).strftime("%Y-%m-%d"),
+        )
         return delay
     return None
 
@@ -1363,7 +1388,7 @@ def main():
         db = SessionLocal()
         # Reconcile orphan trades from previous crashed/offline sessions
         try:
-            PaperTradingManager().reconcile_orphan_trades(db)
+            PaperTradingManager().reconcile_orphan_trades(db, provider=get_data_provider())
         except Exception as ex:
             print(f"Error during startup trade reconciliation: {ex}")
 
@@ -1415,6 +1440,11 @@ def main():
 
         # Auto-refresh Angel One session daily before pre-market (8:45 AM IST Mon-Fri)
         def daily_angel_session_refresh():
+            ist_now = get_current_ist_time()
+            if not is_trading_day(ist_now):
+                closed_reason = get_market_closed_reason(ist_now) or "non-trading day"
+                print(f"[{ist_now}] market closed ({closed_reason}). Skipping daily Angel One session refresh.")
+                return
             try:
                 from scripts.angel_auto_login import generate_angel_session, update_env_file, ENV_PATH, load_env_variables
                 load_env_variables()
@@ -1429,7 +1459,28 @@ def main():
             except Exception as e:
                 print(f"[{datetime.now(IST)}] Daily Angel One SmartAPI session refresh failed: {e}")
 
+        def run_eod_squareoff_job():
+            ist_now = get_current_ist_time()
+            if not is_trading_day(ist_now):
+                closed_reason = get_market_closed_reason(ist_now) or "non-trading day"
+                print(f"[{ist_now}] market closed ({closed_reason}). Skipping EOD square-off.")
+                return
+            db_eod = SessionLocal()
+            try:
+                res = PaperTradingManager().run_eod_squareoff(db_eod, now_utc=ist_now.astimezone(timezone.utc))
+                print(f"[{ist_now}] EOD square-off finished: {res}")
+            except Exception as ex:
+                logger.error(f"EOD square-off job failed: {ex}")
+                RUNTIME_TELEMETRY.record_error("EODSquareoff", str(ex))
+            finally:
+                db_eod.close()
+
         def run_daily_snapshot_cleanup():
+            ist_now = get_current_ist_time()
+            if not is_trading_day(ist_now):
+                closed_reason = get_market_closed_reason(ist_now) or "non-trading day"
+                print(f"[{ist_now}] market closed ({closed_reason}). Skipping daily contract snapshot cleanup.")
+                return
             db_clean = SessionLocal()
             try:
                 from signals.option_momentum import cleanup_stale_contract_snapshots
@@ -1440,11 +1491,19 @@ def main():
                 db_clean.close()
 
         def run_daily_summary_1545():
+            ist_now = get_current_ist_time()
+            if not is_trading_day(ist_now):
+                closed_reason = get_market_closed_reason(ist_now) or "non-trading day"
+                print(f"[{ist_now}] market closed ({closed_reason}). Skipping 15:45 daily summary.")
+                return
             from worker.daily_summary import run_daily_v3_summary_job
             run_daily_v3_summary_job()
 
         def run_shadow_price_tracker():
             if not is_market_open():
+                closed_reason = get_market_closed_reason(get_current_ist_time())
+                if closed_reason:
+                    logger.info(f"[run_shadow_price_tracker] market closed ({closed_reason}).")
                 return
             db_shadow = SessionLocal()
             try:
@@ -1455,6 +1514,7 @@ def main():
                 db_shadow.close()
 
         scheduler.add_job(daily_angel_session_refresh, 'cron', id='daily_angel_session_refresh', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
+        scheduler.add_job(run_eod_squareoff_job, 'cron', id='eod_squareoff_1525', day_of_week='mon-fri', hour=15, minute=25, timezone=IST)
         scheduler.add_job(run_daily_summary_1545, 'cron', id='daily_summary_1545', day_of_week='mon-fri', hour=15, minute=45, timezone=IST)
         scheduler.add_job(run_daily_snapshot_cleanup, 'cron', id='daily_snapshot_cleanup', day_of_week='mon-fri', hour=16, minute=0, timezone=IST)
         scheduler.add_job(run_market_scan, 'interval', id='run_market_scan', minutes=1, next_run_time=datetime.now(IST))

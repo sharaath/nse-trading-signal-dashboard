@@ -57,6 +57,8 @@ def calculate_dte(expiry_str: Optional[str], now_ist: Optional[datetime] = None)
 class NSEOptionChainProvider:
     _angel_scrip_cache: Dict[str, List[Dict[str, Any]]] = {}
     _prev_oi_cache: Dict[str, int] = {}
+    # Strikes of open/pending trades: always quoted, even after spot moves away from them
+    _watched_strikes: Dict[str, set] = {}
 
     def __init__(self):
         self.session: Optional[requests.Session] = None
@@ -192,6 +194,7 @@ class NSEOptionChainProvider:
             step = 50 if symbol == "NIFTY" else 100
             atm = int(round(spot_price / step) * step)
             strikes = [atm + (i * step) for i in range(-3, 4)]
+            strikes = sorted(set(strikes) | self._watched_strikes.get(symbol, set()))
 
             if symbol not in self._angel_scrip_cache:
                 s_res, sc, jwt = self._call_smartapi_with_token_retry(
