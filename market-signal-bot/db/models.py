@@ -331,6 +331,73 @@ class SettingChange(Base):
     source = Column(String, nullable=True)
     commit_hash = Column(String, nullable=True)
 
+
+class AlertFeature(Base):
+    """
+    Logging-only feature snapshot captured at alert time for every alert (SENT or BLOCKED)
+    and linked paper trades (with post-exit outcome columns filled on trade close).
+    """
+    __tablename__ = "alert_features"
+    __table_args__ = (
+        Index("ix_alert_features_ver_ts", "strategy_version", "timestamp"),
+        Index("ix_alert_features_alert_trade", "alert_id", "paper_trade_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    alert_id = Column(Integer, index=True, nullable=True)
+    paper_trade_id = Column(Integer, index=True, nullable=True)
+    plan_type = Column(String, nullable=True)  # PLAN_A | PLAN_B | None
+    strategy_version = Column(String, index=True, nullable=False)
+    code_version = Column(String, nullable=True)
+    timestamp = Column(DateTime(timezone=True), index=True, default=lambda: datetime.now(timezone.utc))
+
+    alert_status = Column(String, index=True, nullable=False)  # SENT | BLOCKED
+    block_reason = Column(String, nullable=True)
+    contract = Column(String, index=True, nullable=False)
+
+    # Session & pacing context
+    minutes_since_market_open = Column(Float, nullable=True)
+    minutes_since_prev_alert = Column(Float, nullable=True)
+    alert_number_of_day = Column(Integer, nullable=True)
+    consecutive_losses_today = Column(Integer, nullable=True, default=0)
+
+    # Contract & option features
+    symbol = Column(String, index=True, nullable=False)
+    option_type = Column(String, nullable=True)  # CE | PE
+    setup_source = Column(String, nullable=True)  # ONE_MIN_SPIKE | DAY_CHANGE_SCAN
+    premium = Column(Float, nullable=True)
+    extension_pct = Column(Float, nullable=True)
+    extension_atr = Column(Float, nullable=True)
+    one_min_pct_change = Column(Float, nullable=True)
+    day_pct_change = Column(Float, nullable=True)
+    interval_volume = Column(Integer, nullable=True)
+    open_interest = Column(Integer, nullable=True)
+    oi_change = Column(Integer, nullable=True)
+    iv = Column(Float, nullable=True)
+    iv_recent_avg = Column(Float, nullable=True)
+    iv_vs_recent_avg = Column(Float, nullable=True)
+    spread_pct = Column(Float, nullable=True)
+    dte = Column(Integer, nullable=True)
+
+    # Spot & volatility context
+    spot_price = Column(Float, nullable=True)
+    spot_pct_from_open = Column(Float, nullable=True)
+    spot_dist_vwap_atr = Column(Float, nullable=True)
+    spot_dist_ema9_atr = Column(Float, nullable=True)
+    adx_14 = Column(Float, nullable=True)
+    india_vix = Column(Float, nullable=True)
+
+    # Execution timing features
+    quote_age_seconds = Column(Float, nullable=True)
+    alert_latency_seconds = Column(Float, nullable=True)
+
+    # Paper-trade outcome columns (populated when trade closes)
+    time_to_exit_seconds = Column(Float, nullable=True)
+    mfe_r = Column(Float, nullable=True)
+    mae_r = Column(Float, nullable=True)
+    t1_reached_before_sl = Column(Boolean, nullable=True)
+    final_r = Column(Float, nullable=True)
+
 def install_system_settings_audit_triggers(target_engine=None) -> None:
     """
     Installs SQLite triggers on `system_settings` so any direct INSERT, UPDATE, or DELETE

@@ -26,6 +26,7 @@ from config.system_settings import clear_system_settings_cache, update_system_se
 from db.instruments import INSTRUMENTS_REGISTRY, get_grouped_instruments, get_instrument_metadata, get_lot_size
 from signals.option_chain_provider import NSEOptionChainProvider
 from signals.shadow_tracker import summarize_shadow_blocked_contracts
+from signals.alert_features import ALERT_FEATURE_COLUMNS, build_features_table_rows
 from worker.main import run_market_scan, TELEGRAM_BOT_TOKEN, PERSONAL_USE_ONLY
 
 app = FastAPI(title="MarketSignalBot API", version="1.0.0")
@@ -1682,6 +1683,47 @@ def get_analytics_shadow_blocked(
         gate_category=gate_category,
         strategy_version=strategy_version,
     )
+
+
+@app.get("/analytics/features")
+def get_analytics_features(
+    db: Session = Depends(get_db),
+    strategy_version: Optional[str] = None,
+    alert_status: Optional[str] = None,
+    include_blocked: bool = True,
+    format: str = Query("json", pattern="^(json|csv)$"),
+    limit: int = Query(5000, ge=1, le=50000),
+):
+    """Returns a flat CSV-friendly feature table from `alert_features` for a given `strategy_version`."""
+    rows = build_features_table_rows(
+        db=db,
+        strategy_version=strategy_version,
+        alert_status=alert_status,
+        include_blocked=include_blocked,
+        limit=limit,
+    )
+    if format == "csv":
+        import csv
+        import io
+        from fastapi.responses import PlainTextResponse
+
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=list(ALERT_FEATURE_COLUMNS), extrasaction="ignore")
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r)
+        fname = f"alert_features_{strategy_version or 'all'}.csv"
+        return PlainTextResponse(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+    return {
+        "columns": list(ALERT_FEATURE_COLUMNS),
+        "count": len(rows),
+        "strategy_version": strategy_version,
+        "rows": rows,
+    }
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from signals.option_gates import (
     passes_all_gates,
 )
 from signals.shadow_tracker import update_shadow_prices_from_chain
+from signals.alert_features import extract_chain_row_features, record_alert_feature_snapshot
 from signals.option_momentum import OptionMomentumDetector
 from signals.option_trades import format_trade_plan_telegram_alert, append_status_banner_to_alert, TradePlan
 from signals.market_hours import (
@@ -752,10 +753,12 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
             db_save_ms_total = 0.0
             telegram_ms_total = 0.0
             for blk in chain.get("_blocked_candidates", []):
+                blk_contract = blk["contract"]
+                blk_sym = blk.get("symbol", symbol)
                 log_blocked_contract_scan(
                     db=db,
-                    symbol=blk.get("symbol", symbol),
-                    contract_str=blk["contract"],
+                    symbol=blk_sym,
+                    contract_str=blk_contract,
                     spot_price=float(blk.get("spot_price", 0.0) or 0.0),
                     direction="BUY_CALL" if blk.get("option_type") == "CE" else "BUY_PUT",
                     reason=blk["reason"],
@@ -763,6 +766,29 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     symboltoken=blk.get("symboltoken"),
                     source_path=blk.get("source_path") or "option_detector",
                     blocked_at=utc_now,
+                )
+                extra_f = extract_chain_row_features(chain, blk_contract, blk_sym)
+                record_alert_feature_snapshot(
+                    db=db,
+                    alert_status="BLOCKED",
+                    contract=blk_contract,
+                    symbol=blk_sym,
+                    option_type=blk.get("option_type"),
+                    timestamp_utc=utc_now,
+                    block_reason=blk["reason"],
+                    setup_source=("ONE_MIN_SPIKE" if blk.get("source_path") == "detect_momentum" else ("DAY_CHANGE_SCAN" if blk.get("source_path") == "scan_active_setups" else None)),
+                    premium=float(blk.get("price", 0.0) or 0.0) or extra_f.get("premium"),
+                    day_pct_change=extra_f.get("day_pct_change"),
+                    interval_volume=extra_f.get("interval_volume"),
+                    open_interest=extra_f.get("open_interest"),
+                    oi_change=extra_f.get("oi_change"),
+                    iv=extra_f.get("iv"),
+                    spread_pct=extra_f.get("spread_pct"),
+                    dte=extra_f.get("dte"),
+                    spot_price=float(blk.get("spot_price", 0.0) or 0.0),
+                    spot_df=chain.get("_spot_df"),
+                    spot_adx=chain.get("_spot_adx"),
+                    strategy_version=strategy_ver,
                 )
 
             all_alerts = alerts + [s for s in structural_setups if not any(a["contract"] == s["contract"] for a in alerts)]
@@ -820,6 +846,19 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         source_path="option_scanner",
                         blocked_at=utc_now,
                     )
+                    record_alert_feature_snapshot(
+                        db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                        option_type=alert.get("option_type"), timestamp_utc=utc_now, block_reason=gate_block_reason,
+                        setup_source=alert.get("setup_source"), premium=current_price,
+                        extension_pct=alert.get("extension_pct"), extension_atr=alert.get("extension_atr"),
+                        one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                        interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                        open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                        iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                        strategy_version=strategy_ver,
+                    )
                     continue
 
                 # High-Conviction Setup Filter: score gate OFF by default (log score only), R:R gate active
@@ -839,6 +878,19 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         price=current_price, symboltoken=alert.get("symboltoken"),
                         source_path="option_scanner", blocked_at=utc_now,
                     )
+                    record_alert_feature_snapshot(
+                        db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                        option_type=alert.get("option_type"), timestamp_utc=utc_now, block_reason=reason_score,
+                        setup_source=alert.get("setup_source"), premium=current_price,
+                        extension_pct=alert.get("extension_pct"), extension_atr=alert.get("extension_atr"),
+                        one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                        interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                        open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                        iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                        strategy_version=strategy_ver,
+                    )
                     continue
                 if rr_val < min_rr:
                     reason_rr = f"MIN_RR_FAILED: {rr_val:.2f} < {min_rr:.2f}"
@@ -849,6 +901,19 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         reason=reason_rr, strategy_score=float(trade_score or 0.0),
                         price=current_price, symboltoken=alert.get("symboltoken"),
                         source_path="option_scanner", blocked_at=utc_now,
+                    )
+                    record_alert_feature_snapshot(
+                        db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                        option_type=alert.get("option_type"), timestamp_utc=utc_now, block_reason=reason_rr,
+                        setup_source=alert.get("setup_source"), premium=current_price,
+                        extension_pct=alert.get("extension_pct"), extension_atr=alert.get("extension_atr"),
+                        one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                        interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                        open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                        iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                        strategy_version=strategy_ver,
                     )
                     continue
 
@@ -916,6 +981,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                 scan_price = current_price
                 fresh_ltp = current_price
                 quote_time_utc: datetime = utc_now
+                quote_age_s: Optional[float] = None
                 used_fresh_refetch = False
                 if effective_data_source == "live" and hasattr(data_provider, "get_option_ltp_rest"):
                     t_refetch = time.monotonic()
@@ -943,6 +1009,20 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                             price=scan_price, symboltoken=alert.get("symboltoken"),
                             source_path="dispatch_freshness", blocked_at=now_refetch_utc,
                         )
+                        record_alert_feature_snapshot(
+                            db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                            option_type=alert.get("option_type"), timestamp_utc=now_refetch_utc, block_reason=stale_reason,
+                            setup_source=setup_source_val, premium=scan_price,
+                            extension_pct=trade_plan.extension_pct if trade_plan else alert.get("extension_pct"),
+                            extension_atr=trade_plan.extension_atr if trade_plan else alert.get("extension_atr"),
+                            one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                            interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                            open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                            iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                            spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                            spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                            strategy_version=strategy_ver,
+                        )
                         continue
                     fresh_ltp = float(q_fresh["ltp"])
                     q_ts = _ensure_utc(q_fresh.get("quote_time")) or now_refetch_utc
@@ -967,6 +1047,20 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                             price=fresh_ltp, symboltoken=alert.get("symboltoken"),
                             source_path="dispatch_freshness", blocked_at=now_refetch_utc,
                         )
+                        record_alert_feature_snapshot(
+                            db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                            option_type=alert.get("option_type"), timestamp_utc=now_refetch_utc, block_reason=stale_reason,
+                            setup_source=setup_source_val, premium=fresh_ltp,
+                            extension_pct=trade_plan.extension_pct if trade_plan else alert.get("extension_pct"),
+                            extension_atr=trade_plan.extension_atr if trade_plan else alert.get("extension_atr"),
+                            one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                            interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                            open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                            iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                            spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                            spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                            quote_age_seconds=quote_age_s, strategy_version=strategy_ver,
+                        )
                         continue
                     if quote_age_s > max_latency_s:
                         stale_reason = (
@@ -981,6 +1075,20 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                             reason=stale_reason, strategy_score=float(trade_score or 0.0),
                             price=fresh_ltp, symboltoken=alert.get("symboltoken"),
                             source_path="dispatch_freshness", blocked_at=now_refetch_utc,
+                        )
+                        record_alert_feature_snapshot(
+                            db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                            option_type=alert.get("option_type"), timestamp_utc=now_refetch_utc, block_reason=stale_reason,
+                            setup_source=setup_source_val, premium=fresh_ltp,
+                            extension_pct=trade_plan.extension_pct if trade_plan else alert.get("extension_pct"),
+                            extension_atr=trade_plan.extension_atr if trade_plan else alert.get("extension_atr"),
+                            one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                            interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                            open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                            iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                            spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                            spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                            quote_age_seconds=quote_age_s, strategy_version=strategy_ver,
                         )
                         continue
 
@@ -1029,6 +1137,20 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                             reason=sl_reason, strategy_score=float(trade_score or 0.0),
                             price=current_price, symboltoken=alert.get("symboltoken"),
                             source_path="option_scanner", blocked_at=utc_now,
+                        )
+                        record_alert_feature_snapshot(
+                            db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                            option_type=alert.get("option_type"), timestamp_utc=utc_now, block_reason=sl_reason,
+                            setup_source=setup_source_val, premium=current_price,
+                            extension_pct=trade_plan.extension_pct if trade_plan else alert.get("extension_pct"),
+                            extension_atr=trade_plan.extension_atr if trade_plan else alert.get("extension_atr"),
+                            one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                            interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                            open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                            iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                            spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                            spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                            quote_age_seconds=quote_age_s, strategy_version=strategy_ver,
                         )
                         continue
 
@@ -1101,6 +1223,20 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                             price=current_price, symboltoken=alert.get("symboltoken"),
                             source_path="paper_trade_atomic", blocked_at=utc_now,
                         )
+                        record_alert_feature_snapshot(
+                            db=db, alert_status="BLOCKED", contract=contract_key, symbol=alert["symbol"],
+                            option_type=alert.get("option_type"), timestamp_utc=utc_now, block_reason=block_msg,
+                            setup_source=final_setup_source, premium=current_price,
+                            extension_pct=trade_plan.extension_pct if trade_plan else alert.get("extension_pct"),
+                            extension_atr=trade_plan.extension_atr if trade_plan else alert.get("extension_atr"),
+                            one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                            interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                            open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                            iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                            spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                            spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                            quote_age_seconds=quote_age_s, strategy_version=strategy_ver,
+                        )
                         continue
 
                 db.commit()
@@ -1118,6 +1254,21 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
 
                 # Dispatch Telegram alert ONLY for live market hours (never send Telegram spam on simulated/test runs)
                 if effective_data_source != "live":
+                    record_alert_feature_snapshot(
+                        db=db, alert_status="SENT", alert_id=history_entry.id,
+                        paper_trades=[plan_a_trade, plan_b_trade],
+                        contract=contract_key, symbol=alert["symbol"],
+                        option_type=alert.get("option_type"), timestamp_utc=utc_now,
+                        setup_source=final_setup_source, premium=current_price,
+                        extension_pct=history_entry.extension_pct, extension_atr=history_entry.extension_atr,
+                        one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                        interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                        open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                        iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                        quote_age_seconds=quote_age_s, strategy_version=strategy_ver,
+                    )
                     logger.info(f"Skipping Telegram dispatch for non-live option signal ({effective_data_source}).")
                     continue
 
@@ -1130,6 +1281,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                     t_tg = time.monotonic()
                     msg_id = send_telegram_alert(msg, chat_id)
                     telegram_ms_total += (time.monotonic() - t_tg) * 1000.0
+                    alert_lat_s: Optional[float] = None
                     if msg_id:
                         history_entry.telegram_message_id = msg_id
                         history_entry.telegram_chat_id = chat_id
@@ -1149,6 +1301,22 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                                 alert_lat_s,
                                 date_ist=sent_time_utc.astimezone(IST).strftime("%Y-%m-%d"),
                             )
+                    record_alert_feature_snapshot(
+                        db=db, alert_status="SENT", alert_id=history_entry.id,
+                        paper_trades=[plan_a_trade, plan_b_trade],
+                        contract=contract_key, symbol=alert["symbol"],
+                        option_type=alert.get("option_type"), timestamp_utc=utc_now,
+                        setup_source=final_setup_source, premium=current_price,
+                        extension_pct=history_entry.extension_pct, extension_atr=history_entry.extension_atr,
+                        one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                        interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                        open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                        iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                        quote_age_seconds=quote_age_s, alert_latency_seconds=alert_lat_s,
+                        strategy_version=strategy_ver,
+                    )
                     record_alert_dispatched(contract_key, current_price, db=db)
 
                     # Close stale earlier-day alerts, then supersede today's prior open alerts asynchronously
@@ -1170,6 +1338,22 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
                         and (_ensure_utc(p.timestamp).astimezone(IST).date() == ist_now.date() if p.timestamp else False)
                     ]
                     dispatch_supersede_edits_async(prior_payload, alert["contract"], current_price, timeout_seconds=3.0)
+                else:
+                    record_alert_feature_snapshot(
+                        db=db, alert_status="SENT", alert_id=history_entry.id,
+                        paper_trades=[plan_a_trade, plan_b_trade],
+                        contract=contract_key, symbol=alert["symbol"],
+                        option_type=alert.get("option_type"), timestamp_utc=utc_now,
+                        setup_source=final_setup_source, premium=current_price,
+                        extension_pct=history_entry.extension_pct, extension_atr=history_entry.extension_atr,
+                        one_min_pct_change=alert.get("pct_change"), day_pct_change=alert.get("day_pct_change"),
+                        interval_volume=alert.get("interval_volume", 0) or alert.get("volume", 0),
+                        open_interest=alert.get("open_interest"), oi_change=alert.get("oi_change"),
+                        iv=alert.get("iv"), spread_pct=alert.get("spread_pct"), dte=alert.get("dte"),
+                        spot_price=float(alert.get("spot_price", 0.0) or 0.0),
+                        spot_df=chain.get("_spot_df"), spot_adx=chain.get("_spot_adx"),
+                        quote_age_seconds=quote_age_s, strategy_version=strategy_ver,
+                    )
 
             total_ms = (time.monotonic() - t_scan_start) * 1000.0
             logger.info(

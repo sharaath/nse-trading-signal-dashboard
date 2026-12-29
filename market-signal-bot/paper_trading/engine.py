@@ -180,6 +180,11 @@ class PaperTradingManager:
             if trade.qty > 0:
                 self._apply_slice_costs_and_pnl(trade, close_px, trade.qty)
             self._finalize_trade_close(trade, "EOD_SQUAREOFF", close_px, close_ts)
+            try:
+                from signals.alert_features import sync_alert_feature_outcome
+                sync_alert_feature_outcome(db, trade, commit=False)
+            except Exception:
+                pass
             logger.warning(
                 f"Reconciled orphan trade {trade.option_contract} from {trade_entry_date} "
                 f"(EOD Squareoff @ ₹{close_px:.2f}, exit_time={close_ts.astimezone(IST).isoformat()}, candle={used_candle})."
@@ -254,6 +259,11 @@ class PaperTradingManager:
             if trade.qty > 0:
                 self._apply_slice_costs_and_pnl(trade, close_px, trade.qty)
             self._finalize_trade_close(trade, "EOD_SQUAREOFF", close_px, close_ts)
+            try:
+                from signals.alert_features import sync_alert_feature_outcome
+                sync_alert_feature_outcome(db, trade, commit=False)
+            except Exception:
+                pass
             closed_count += 1
             if notify_fn:
                 try:
@@ -887,6 +897,11 @@ class PaperTradingManager:
                 if trade.qty > 0:
                     self._apply_slice_costs_and_pnl(trade, level, trade.qty)
                 self._finalize_trade_close(trade, exit_reason, level, bar_ts)
+                try:
+                    from signals.alert_features import sync_alert_feature_outcome
+                    sync_alert_feature_outcome(db, trade, commit=False)
+                except Exception:
+                    pass
                 trade.audit_flag = self._append_audit_flag(trade.audit_flag, "GAP_RECONCILED")
                 trade.active_gap_started_at = None
                 self._append_trade_event(trade, {
@@ -929,6 +944,11 @@ class PaperTradingManager:
                 if trade.qty > 0:
                     self._apply_slice_costs_and_pnl(trade, level, trade.qty)
                 self._finalize_trade_close(trade, exit_reason, level, bar_ts)
+                try:
+                    from signals.alert_features import sync_alert_feature_outcome
+                    sync_alert_feature_outcome(db, trade, commit=False)
+                except Exception:
+                    pass
                 trade.audit_flag = self._append_audit_flag(trade.audit_flag, "GAP_RECONCILED")
                 trade.active_gap_started_at = None
                 self._append_trade_event(trade, {
@@ -1244,6 +1264,12 @@ class PaperTradingManager:
             )
             init_q = trade.initial_qty or 1
             trade.realized_r = round((trade.net_pnl or 0.0) / (risk_pts * init_q), 2)
+            if db is not None:
+                try:
+                    from signals.alert_features import sync_alert_feature_outcome
+                    sync_alert_feature_outcome(db, trade, commit=False)
+                except Exception:
+                    pass
 
         # 2. EOD Auto-squareoff (Mandatory session close)
         if is_eod:
