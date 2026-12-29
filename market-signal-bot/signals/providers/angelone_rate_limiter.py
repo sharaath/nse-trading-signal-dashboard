@@ -24,6 +24,7 @@ class RuntimeTelemetry:
         self._outages_by_date: Dict[str, List[Dict[str, Any]]] = {}
         self._late_jobs_by_date: Dict[str, List[Dict[str, Any]]] = {}
         self._integrity_audits_by_date: Dict[str, Dict[str, Any]] = {}
+        self._alert_latencies_by_date: Dict[str, List[float]] = {}
         self._active_outage_start_utc: Optional[datetime] = None
         self._active_outage_alerted: bool = False
 
@@ -196,6 +197,39 @@ class RuntimeTelemetry:
             data = self._integrity_audits_by_date.get(key)
             return dict(data) if data is not None else None
 
+    def record_alert_latency(self, latency_seconds: float, date_ist: Optional[str] = None):
+        key = date_ist or self._today_ist_str()
+        val = max(0.0, float(latency_seconds))
+        with self._lock:
+            bucket = self._alert_latencies_by_date.setdefault(key, [])
+            bucket.append(round(val, 3))
+            if len(bucket) > 1000:
+                del bucket[:-1000]
+
+    def get_alert_latency_stats(self, date_ist: Optional[str] = None) -> Dict[str, Any]:
+        key = date_ist or self._today_ist_str()
+        with self._lock:
+            samples = sorted(self._alert_latencies_by_date.get(key, []))
+        if not samples:
+            return {"count": 0, "p50_seconds": None, "p95_seconds": None}
+        return {
+            "count": len(samples),
+            "p50_seconds": round(self._percentile(samples, 50), 2),
+            "p95_seconds": round(self._percentile(samples, 95), 2),
+        }
+
+    @staticmethod
+    def _percentile(sorted_vals: List[float], pct: float) -> float:
+        if not sorted_vals:
+            return 0.0
+        if len(sorted_vals) == 1:
+            return float(sorted_vals[0])
+        k = (len(sorted_vals) - 1) * (pct / 100.0)
+        lo = int(k)
+        hi = min(len(sorted_vals) - 1, lo + 1)
+        frac = k - lo
+        return float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac)
+
     def reset(self):
         with self._lock:
             self._errors_by_date.clear()
@@ -203,8 +237,7 @@ class RuntimeTelemetry:
             self._outages_by_date.clear()
             self._late_jobs_by_date.clear()
             self._integrity_audits_by_date.clear()
-            self._outages_by_date.clear()
-            self._late_jobs_by_date.clear()
+            self._alert_latencies_by_date.clear()
             self._active_outage_start_utc = None
             self._active_outage_alerted = False
 

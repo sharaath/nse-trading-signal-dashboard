@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from db.database import SessionLocal
 from db.models import OptionMomentumHistory, PaperTrade, SystemSettings, UserSubscription
-from config.system_settings import get_system_setting_str
+from config.system_settings import get_system_setting_str, DEGRADED_DATES_IST
 from signals.market_hours import IST, get_current_ist_time, get_market_closed_reason, is_trading_day
 from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
 from worker.option_scanner import send_telegram_alert
@@ -41,7 +41,7 @@ def _is_post_fix_version(ver: Optional[str]) -> bool:
 
 def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> bool:
     flag = audit_flag or ""
-    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG", "PHANTOM_TRAIL_FILL", "TRAIL_STOP_JUMP", "FILL_SANITY_FAIL", "SUSPECT_PRE_V35")):
+    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG", "PHANTOM_TRAIL_FILL", "TRAIL_STOP_JUMP", "FILL_SANITY_FAIL", "SUSPECT_PRE_V35", "NO_PAPER_TRADE_LATENCY")):
         return False
     if (data_source or "").lower() in ("simulated", "synthetic", "test", "fallback", "offline"):
         return False
@@ -141,6 +141,24 @@ def build_daily_v3_summary(
     outage_dur_str = RUNTIME_TELEMETRY.format_duration(outage_secs)
     late_job_count = int(late_jobs) if late_jobs is not None else RUNTIME_TELEMETRY.get_late_job_count(date_str)
 
+    # Alert latency p50 / p95 (quote_time -> sent_time from DB alerts, falling back to in-memory telemetry)
+    db_latency_samples = sorted(
+        max(0.0, (_to_utc(a.sent_time) - _to_utc(a.quote_time)).total_seconds())
+        for a in today_alerts
+        if getattr(a, "quote_time", None) is not None and getattr(a, "sent_time", None) is not None
+    )
+    if db_latency_samples:
+        lat_count = len(db_latency_samples)
+        lat_p50 = round(RUNTIME_TELEMETRY._percentile(db_latency_samples, 50), 2)
+        lat_p95 = round(RUNTIME_TELEMETRY._percentile(db_latency_samples, 95), 2)
+    else:
+        lat_stats = RUNTIME_TELEMETRY.get_alert_latency_stats(date_str)
+        lat_count = int(lat_stats["count"])
+        lat_p50 = lat_stats["p50_seconds"]
+        lat_p95 = lat_stats["p95_seconds"]
+    lat_str = f"{lat_p50:.2f}s / {lat_p95:.2f}s (n={lat_count})" if lat_count > 0 and lat_p50 is not None and lat_p95 is not None else "N/A"
+    is_degraded_day = date_str in DEGRADED_DATES_IST
+
     # Per-setup_source breakdown (ONE_MIN_SPIKE vs DAY_CHANGE_SCAN; unattributed legacy/null ignored unless present)
     setup_sources: Dict[str, Dict[str, Any]] = {}
     for src_name in sorted(
@@ -209,6 +227,10 @@ def build_daily_v3_summary(
         "outage_duration": outage_dur_str,
         "late_jobs": late_job_count,
         "errors": errors,
+        "alert_latency_samples": lat_count,
+        "alert_latency_p50_seconds": lat_p50,
+        "alert_latency_p95_seconds": lat_p95,
+        "degraded_day": is_degraded_day,
         "distinct_trading_days": len(version_trading_days),
         "version_ce_trades": version_ce_trades,
         "version_pe_trades": version_pe_trades,
@@ -233,7 +255,7 @@ def build_daily_v3_summary(
 
     msg_lines = [
         f"📊 *DAILY TRADING SUMMARY (15:45 IST) — {strategy_version} ({engine_label})*",
-        f"*Date:* `{date_str}` (IST)",
+        f"*Date:* `{date_str}` (IST)" + (" ⚠️ *DEGRADED DAY*" if is_degraded_day else ""),
         "",
         f"• *Alerts Sent:* `{metrics['alerts_sent']}`",
         f"• *Trades Executed:* `{metrics['trades']}` (Closed: `{metrics['closed_trades']}`)",
@@ -242,6 +264,7 @@ def build_daily_v3_summary(
         f"• *Data Gaps (>30s):* `{metrics['data_gaps']}`",
         f"• *Feed Outages (>2m):* `{metrics['outages']}` ({metrics['outage_duration']})",
         f"• *Late Jobs (>20s):* `{metrics['late_jobs']}`",
+        f"• *Alert Latency (p50 / p95):* `{lat_str}`",
         f"• *Errors:* `{metrics['errors']}`",
         f"• *Distinct Trading Days ({strategy_version}):* `{metrics['distinct_trading_days']}`",
         f"• *Version CE / PE Trades:* `{metrics['version_ce_trades']}` / `{metrics['version_pe_trades']}`",

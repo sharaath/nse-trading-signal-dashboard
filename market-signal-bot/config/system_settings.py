@@ -80,6 +80,8 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "daily_summary_time_ist": "15:45",
     "fill_sanity_max_ltp_diff_pct": "2.0",
     "fill_sanity_candle_tolerance_pct": "1.0",
+    "max_alert_drift_pct": "3.0",
+    "max_alert_latency_seconds": "20.0",
 
     # Risk & Session limits
     "max_daily_loss": "5000",
@@ -208,10 +210,15 @@ NON_STRATEGY_SETTING_KEYS = frozenset({
     "daily_summary_time_ist",
     "fill_sanity_max_ltp_diff_pct",
     "fill_sanity_candle_tolerance_pct",
+    "max_alert_drift_pct",
+    "max_alert_latency_seconds",
     "telegram_chat_id",
     "max_acceptable_age_spot",
     "max_acceptable_age_option_chain",
 })
+
+# IST dates marked degraded due to execution/latency incidents (surfaced in analytics & summary)
+DEGRADED_DATES_IST = frozenset({"2026-12-29"})
 
 
 def bump_strategy_version_str(current: Optional[str]) -> str:

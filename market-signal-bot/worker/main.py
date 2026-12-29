@@ -24,7 +24,8 @@ from signals.providers.angelone_rate_limiter import ANGEL_RATE_LIMITER, RUNTIME_
 from signals.engine import calculate_consensus_signal
 from signals.strike_selector import score_and_select_best_strike
 from paper_trading.engine import PaperTradingManager
-from worker.option_scanner import run_option_momentum_scan, check_spot_structural_confluence, chain_provider
+from worker.option_scanner import run_option_momentum_scan, check_spot_structural_confluence, chain_provider, close_stale_momentum_alerts
+from worker.logging_setup import setup_worker_logging
 from signals.option_gates import passes_all_gates, log_blocked_contract_scan
 from signals.shadow_tracker import update_due_shadow_contracts
 from signals.market_hours import (
@@ -1361,6 +1362,9 @@ def main():
     import uvicorn
     from apscheduler.events import EVENT_JOB_MISSED, EVENT_JOB_SUBMITTED
 
+    log_path = setup_worker_logging()
+    logger.info(f"Worker rotating file logging initialized at {log_path}")
+
     lock_handle = acquire_worker_singleton_lock()
     if lock_handle is None:
         existing_info = ""
@@ -1401,6 +1405,10 @@ def main():
 
         from config.system_settings import seed_default_settings
         seed_default_settings(db)
+        try:
+            close_stale_momentum_alerts(db, reference_ist_date=get_current_ist_time().date())
+        except Exception as ex:
+            logger.warning(f"Error closing stale momentum alerts on startup: {ex}")
         try:
             persist_worker_runtime_status(db)
         except Exception:
@@ -1523,7 +1531,22 @@ def main():
             finally:
                 db_shadow.close()
 
+        def daily_futures_master_refresh_0900():
+            ist_now = get_current_ist_time()
+            if not is_trading_day(ist_now):
+                closed_reason = get_market_closed_reason(ist_now) or "non-trading day"
+                logger.info(f"[{ist_now}] market closed ({closed_reason}). Skipping 09:00 futures master refresh.")
+                return
+            try:
+                prov = get_data_provider()
+                if hasattr(prov, "refresh_near_month_futures_cache"):
+                    resolved = prov.refresh_near_month_futures_cache(force=True, today_date=ist_now.date())
+                    logger.info(f"[FUTURES_MASTER_REFRESH] {resolved}")
+            except Exception as ex:
+                logger.warning(f"Daily 09:00 futures master refresh failed: {ex}")
+
         scheduler.add_job(daily_angel_session_refresh, 'cron', id='daily_angel_session_refresh', day_of_week='mon-fri', hour=8, minute=45, timezone=IST)
+        scheduler.add_job(daily_futures_master_refresh_0900, 'cron', id='daily_futures_master_refresh_0900', day_of_week='mon-fri', hour=9, minute=0, timezone=IST)
         scheduler.add_job(run_eod_squareoff_job, 'cron', id='eod_squareoff_1525', day_of_week='mon-fri', hour=15, minute=25, timezone=IST)
         scheduler.add_job(run_integrity_audit_1540, 'cron', id='integrity_audit_1540', day_of_week='mon-fri', hour=15, minute=40, timezone=IST)
         scheduler.add_job(run_daily_summary_1545, 'cron', id='daily_summary_1545', day_of_week='mon-fri', hour=15, minute=45, timezone=IST)

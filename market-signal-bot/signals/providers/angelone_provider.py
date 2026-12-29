@@ -7,7 +7,8 @@ import threading
 import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import pandas as pd
-from datetime import datetime, timezone, timedelta
+import urllib.request
+from datetime import datetime, date, timezone, timedelta
 from typing import Dict, Any, Optional, List, Tuple
 
 from signals.providers.base import MarketDataProvider
@@ -111,6 +112,8 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         self._last_refresh_attempt_mono: Optional[float] = None
         self._candle_cache: Dict[tuple, tuple] = {}
         self._candle_cache_lock = threading.Lock()
+        self._futures_token_cache: Dict[str, Dict[str, Any]] = {}
+        self._futures_cache_lock = threading.Lock()
         self.ws_event_log: List[Dict[str, Any]] = []
 
         if self.is_connected:
@@ -886,10 +889,181 @@ class AngelOneMarketDataProvider(MarketDataProvider):
             logger.debug(f"Could not fetch contract candles for token {symboltoken}: {e}")
         return pd.DataFrame()
 
+    ANGEL_INSTRUMENT_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+
+    @staticmethod
+    def _parse_master_expiry(expiry_raw: Any) -> Optional[date]:
+        raw = str(expiry_raw or "").strip().upper()
+        if not raw:
+            return None
+        for fmt in ("%d%b%Y", "%d%b%y", "%Y-%m-%d", "%d-%b-%Y"):
+            try:
+                return datetime.strptime(raw, fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    def _fetch_instrument_master(self, timeout_seconds: float = 15.0) -> Optional[List[Dict[str, Any]]]:
+        url = os.environ.get("ANGEL_INSTRUMENT_MASTER_URL", self.ANGEL_INSTRUMENT_MASTER_URL)
+        req = urllib.request.Request(url, headers={"User-Agent": "MarketSignalBot/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return data
+        return None
+
+    def _load_or_refresh_instrument_master(
+        self,
+        force_refresh: bool = False,
+        today_date: Optional[date] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Loads cached Angel One instrument master for `today_date` (IST), downloading once/day."""
+        ref_date = today_date or datetime.now(IST).date()
+        cache_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "cache",
+            "angel_instrument_master.json",
+        )
+        if not force_refresh and os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                if isinstance(payload, dict) and payload.get("date_ist") == ref_date.isoformat():
+                    rows = payload.get("rows")
+                    if isinstance(rows, list):
+                        return rows
+            except Exception as ex:
+                logger.debug(f"Could not read cached instrument master: {ex}")
+
+        try:
+            rows = self._fetch_instrument_master()
+            if not isinstance(rows, list):
+                return None
+            # Persist only NFO FUTIDX rows for index futures to keep disk cache compact & fast
+            fut_rows = [
+                {
+                    "token": str(r.get("token") or ""),
+                    "symbol": str(r.get("symbol") or ""),
+                    "name": str(r.get("name") or ""),
+                    "expiry": str(r.get("expiry") or ""),
+                    "exch_seg": str(r.get("exch_seg") or ""),
+                    "instrumenttype": str(r.get("instrumenttype") or ""),
+                }
+                for r in rows
+                if isinstance(r, dict)
+                and str(r.get("exch_seg") or "").upper() == "NFO"
+                and str(r.get("instrumenttype") or "").upper() == "FUTIDX"
+            ]
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({"date_ist": ref_date.isoformat(), "rows": fut_rows}, f)
+            return fut_rows
+        except Exception as ex:
+            logger.warning(f"Failed to download Angel One instrument master: {ex}")
+            return None
+
+    def resolve_near_month_futures_token(
+        self,
+        base_sym: str,
+        force_refresh: bool = False,
+        today_date: Optional[date] = None,
+    ) -> Optional[Tuple[str, str]]:
+        """
+        Resolves near-month index futures (tradingsymbol, token) once/day from the Angel One
+        instrument master (never calls searchScrip for *FUT). Refreshes on new day or rollover,
+        and caches failures so errors cannot repeat every scan.
+        """
+        sym = base_sym.upper().strip()
+        ref_date = today_date or datetime.now(IST).date()
+        ref_date_str = ref_date.isoformat()
+
+        with self._futures_cache_lock:
+            cached = self._futures_token_cache.get(sym)
+            if not force_refresh and cached and cached.get("date_ist") == ref_date_str:
+                exp_s = cached.get("expiry_date")
+                exp_d = date.fromisoformat(exp_s) if exp_s else None
+                # Valid success that hasn't rolled past expiry, OR cached failure for today
+                if (cached.get("failed") is True) or (cached.get("token") and (exp_d is None or exp_d >= ref_date)):
+                    if cached.get("failed"):
+                        return None
+                    return str(cached["tradingsymbol"]), str(cached["token"])
+
+        master_rows = self._load_or_refresh_instrument_master(force_refresh=force_refresh, today_date=ref_date)
+        best = None
+        best_exp: Optional[date] = None
+        sym_pat = re.compile(rf"^{re.escape(sym)}(\d{{2}}[A-Z]{{3}}\d{{2}})FUT$", re.I)
+
+        if isinstance(master_rows, list):
+            for item in master_rows:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("exch_seg") or "").upper() != "NFO":
+                    continue
+                if str(item.get("instrumenttype") or "").upper() != "FUTIDX":
+                    continue
+                ts = str(item.get("symbol") or item.get("tradingsymbol") or "").upper()
+                tok = str(item.get("token") or item.get("symboltoken") or "").strip()
+                if not tok or not ts.startswith(sym) or not ts.endswith("FUT"):
+                    continue
+                if str(item.get("name") or "").upper() not in ("", sym) and not sym_pat.match(ts):
+                    continue
+                exp_d = self._parse_master_expiry(item.get("expiry"))
+                if exp_d is None:
+                    mm = sym_pat.match(ts)
+                    if mm:
+                        exp_d = self._parse_master_expiry(mm.group(1))
+                if exp_d is None or exp_d < ref_date:
+                    continue
+                if best_exp is None or exp_d < best_exp:
+                    best_exp = exp_d
+                    best = (ts, tok, exp_d)
+
+        with self._futures_cache_lock:
+            if best is not None:
+                ts, tok, exp_d = best
+                self._futures_token_cache[sym] = {
+                    "date_ist": ref_date_str,
+                    "tradingsymbol": ts,
+                    "token": tok,
+                    "expiry_date": exp_d.isoformat(),
+                    "failed": False,
+                }
+                logger.info(f"Resolved near-month futures from instrument master: {sym} -> {ts} (token={tok}, exp={exp_d})")
+                return ts, tok
+            self._futures_token_cache[sym] = {
+                "date_ist": ref_date_str,
+                "tradingsymbol": None,
+                "token": None,
+                "expiry_date": None,
+                "failed": True,
+            }
+            logger.warning(f"Near-month futures token unavailable for {sym} on {ref_date_str}; caching failure for today.")
+            return None
+
+    def refresh_near_month_futures_cache(
+        self,
+        symbols: Tuple[str, ...] = ("NIFTY", "BANKNIFTY"),
+        force: bool = True,
+        today_date: Optional[date] = None,
+    ) -> Dict[str, Optional[Tuple[str, str]]]:
+        """Refreshes cached near-month futures tokens (scheduled at 09:00 IST Mon-Fri and on rollover)."""
+        out: Dict[str, Optional[Tuple[str, str]]] = {}
+        ref_date = today_date or datetime.now(IST).date()
+        # Fetch master once across symbols when forcing refresh, then resolve cleanly from disk cache
+        if force:
+            self._load_or_refresh_instrument_master(force_refresh=True, today_date=ref_date)
+            with self._futures_cache_lock:
+                for s in symbols:
+                    self._futures_token_cache.pop(s.upper().strip(), None)
+        for s in symbols:
+            out[s] = self.resolve_near_month_futures_token(s, force_refresh=False, today_date=ref_date)
+        return out
+
     def get_near_month_futures_history(self, symbol: str, interval: str = "15m") -> pd.DataFrame:
         """
-        Fetches near-month index futures OHLCV (e.g., NIFTY/BANKNIFTY NFO FUT)
-        so intraday Daily VWAP can use real exchange futures volume when spot volume is 0.
+        Fetches near-month index futures OHLCV (e.g., NIFTY29DEC26FUT) using the daily
+        cached Angel One instrument master token (never calls searchScrip for NIFTYFUT/BANKNIFTYFUT).
         """
         if not self.is_connected or not self.smart_client:
             return pd.DataFrame()
@@ -901,18 +1075,10 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         else:
             return pd.DataFrame()
         try:
-            res = ANGEL_RATE_LIMITER.call(self.smart_client.searchScrip, "NFO", f"{base_sym}FUT")
-            if not res or not res.get("status") or not res.get("data"):
-                res = ANGEL_RATE_LIMITER.call(self.smart_client.searchScrip, "NFO", base_sym)
-            if res and res.get("status") and res.get("data"):
-                fut_candidates = [
-                    x for x in res["data"]
-                    if str(x.get("tradingsymbol", "")).startswith(base_sym)
-                    and str(x.get("tradingsymbol", "")).endswith("FUT")
-                ]
-                if fut_candidates:
-                    tok = str(fut_candidates[0].get("symboltoken"))
-                    return self.get_contract_candles("NFO", tok, interval=interval, lookback_minutes=720)
+            resolved = self.resolve_near_month_futures_token(base_sym)
+            if resolved:
+                _, tok = resolved
+                return self.get_contract_candles("NFO", tok, interval=interval, lookback_minutes=720)
         except Exception as e:
             logger.debug(f"Futures volume lookup skipped for {base_sym}: {e}")
         return pd.DataFrame()
@@ -980,29 +1146,58 @@ class AngelOneMarketDataProvider(MarketDataProvider):
         scrip_exch, _, tok = resolved
         return self.get_contract_candles(scrip_exch, tok, interval=interval, lookback_minutes=lookback_minutes)
 
+    @staticmethod
+    def _parse_quote_time_utc(data_dict: Dict[str, Any]) -> datetime:
+        """Parses Angel One quote feed time (IST) to UTC, defaulting to current UTC receive time."""
+        for k in ("exchFeedTime", "exchTradeTime", "lastTradeTime", "feedTime"):
+            raw = data_dict.get(k)
+            if not raw:
+                continue
+            for fmt in ("%d-%b-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S"):
+                try:
+                    return datetime.strptime(str(raw).strip(), fmt).replace(tzinfo=IST).astimezone(timezone.utc)
+                except ValueError:
+                    continue
+        return datetime.now(timezone.utc)
+
     def get_option_ltp_rest(
         self,
         option_contract: str,
         symbol: str = "NIFTY",
         timeout_seconds: float = 5.0,
+        tradingsymbol: Optional[str] = None,
+        symboltoken: Optional[str] = None,
+        exchange: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Polls live option LTP via SmartAPI REST (`ltpData`) with explicit timeout handling.
-        Used as a fallback when WebSocket ticks are stale (> 30s) during open paper trades.
+        Used both as a stale-tick fallback during open trades and for fresh pre-dispatch pricing.
         """
         if not self.is_connected or not self.smart_client:
             return None
 
         def _poll() -> Optional[Dict[str, Any]]:
-            resolved = self._resolve_option_scrip(option_contract, symbol=symbol)
-            if not resolved:
-                return None
-            scrip_exch, tsym, tok = resolved
+            if tradingsymbol and symboltoken:
+                scrip_exch = exchange or ("BFO" if "SENSEX" in str(symbol).upper() else "NFO")
+                tsym, tok = str(tradingsymbol), str(symboltoken)
+            else:
+                resolved = self._resolve_option_scrip(option_contract, symbol=symbol)
+                if not resolved:
+                    return None
+                scrip_exch, tsym, tok = resolved
             res = ANGEL_RATE_LIMITER.call(self.smart_client.ltpData, scrip_exch, tsym, tok)
             if res and res.get("status") and res.get("data"):
-                ltp_val = float(res["data"].get("ltp") or 0.0)
+                d = res["data"]
+                ltp_val = float(d.get("ltp") or 0.0)
                 if ltp_val > 0.0:
-                    return {"ltp": ltp_val, "bid": 0.0, "source": "rest_ltp", "tradingsymbol": tsym}
+                    return {
+                        "ltp": ltp_val,
+                        "bid": 0.0,
+                        "source": "rest_ltp",
+                        "tradingsymbol": tsym,
+                        "symboltoken": tok,
+                        "quote_time": self._parse_quote_time_utc(d),
+                    }
             return None
 
         executor = ThreadPoolExecutor(max_workers=1)

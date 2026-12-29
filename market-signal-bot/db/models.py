@@ -112,7 +112,9 @@ class OptionMomentumHistory(Base):
     pullback_mode = Column(String, nullable=True)
     extension_pct = Column(Float, nullable=True)
     extension_atr = Column(Float, nullable=True)
-    audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H
+    audit_flag = Column(String, nullable=True)  # e.g., CLOCK_DRIFT_12H, NO_PAPER_TRADE_LATENCY
+    quote_time = Column(DateTime(timezone=True), nullable=True)
+    sent_time = Column(DateTime(timezone=True), nullable=True)
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class ContractSnapshot(Base):

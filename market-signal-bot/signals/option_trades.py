@@ -94,6 +94,8 @@ class TradePlan(BaseModel):
     extension_atr: Optional[float] = None
     strategy_version: str = "v3.2"
     detected_time_utc: datetime = Field(default_factory=get_current_utc_time)
+    quote_time_utc: Optional[datetime] = None
+    sent_time_utc: Optional[datetime] = None
 
 
 def calculate_option_candle_sl(
@@ -482,6 +484,12 @@ def format_trade_plan_telegram_alert(plan: TradePlan) -> str:
         "",
         f"⏰ *Detected Time:* {sig_time_str}"
     ])
+    if plan.quote_time_utc is not None:
+        q_utc = plan.quote_time_utc.replace(tzinfo=timezone.utc) if plan.quote_time_utc.tzinfo is None else plan.quote_time_utc.astimezone(timezone.utc)
+        lines.append(f"🕒 *Quote Time:* {q_utc.astimezone(IST).strftime('%H:%M:%S IST')}")
+    if plan.sent_time_utc is not None:
+        s_utc = plan.sent_time_utc.replace(tzinfo=timezone.utc) if plan.sent_time_utc.tzinfo is None else plan.sent_time_utc.astimezone(timezone.utc)
+        lines.append(f"📤 *Sent Time:* {s_utc.astimezone(IST).strftime('%H:%M:%S IST')}")
 
     return "\n".join(lines)
 
@@ -705,7 +713,7 @@ class OptionTradePredictor:
                 )
             )
             rationale = (
-                f"Impulsive momentum surge (+{day_pct_change:+.1f}% Day, +{one_min_pct_change:+.1f}% 1m). "
+                f"Impulsive momentum surge ({day_pct_change:+.1f}% Day, {one_min_pct_change:+.1f}% 1m). "
                 f"Plan A executes at market price ₹{pa_entry:.2f} with {pa_risk:.1f} pt SL ({pa_risk/pa_entry*100:.1f}%). "
                 f"{pb_note}"
             )

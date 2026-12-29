@@ -31,4 +31,5 @@ research/**/reports/
 *.sqlite3
 steps/
 logs/
+cache/
 .pytest_cache/

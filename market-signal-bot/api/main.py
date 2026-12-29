@@ -22,7 +22,7 @@ from signals.providers.realtime_provider import RealTimeMarketDataProvider
 from db.database import get_db, SessionLocal, validate_paper_mode
 validate_paper_mode()
 from db.models import SignalHistory, UserSubscription, StrategyState, init_db, OptionMomentumHistory, PaperTrade, SystemSettings, DataQuality, SettingChange
-from config.system_settings import clear_system_settings_cache, update_system_setting
+from config.system_settings import clear_system_settings_cache, update_system_setting, DEGRADED_DATES_IST
 from db.instruments import INSTRUMENTS_REGISTRY, get_grouped_instruments, get_instrument_metadata, get_lot_size
 from signals.option_chain_provider import NSEOptionChainProvider
 from signals.shadow_tracker import summarize_shadow_blocked_contracts
@@ -1101,6 +1101,7 @@ EXCLUDED_AUDIT_FLAGS = (
     "TRAIL_STOP_JUMP",
     "FILL_SANITY_FAIL",
     "SUSPECT_PRE_V35",
+    "NO_PAPER_TRADE_LATENCY",
 )
 
 LEGACY_ENGINE_LABEL = "pre-fix engine — not comparable"
@@ -1403,6 +1404,15 @@ def get_analytics_performance(
         if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     ]
     payload = _build_performance_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
+    degraded_counts: Dict[str, int] = {}
+    for t in trades:
+        if t.entry_time is not None:
+            t_u = t.entry_time.replace(tzinfo=timezone.utc) if t.entry_time.tzinfo is None else t.entry_time.astimezone(timezone.utc)
+            d_str = t_u.astimezone(IST).strftime("%Y-%m-%d")
+            if d_str in DEGRADED_DATES_IST:
+                degraded_counts[d_str] = degraded_counts.get(d_str, 0) + 1
+    payload["degraded_days"] = sorted(DEGRADED_DATES_IST)
+    payload["degraded_day_trade_counts"] = degraded_counts
     if strategy_version is None:
         post_fix_trades = [t for t in trades if is_post_fix_version(getattr(t, "strategy_version", None))]
         legacy_trades = [t for t in trades if not is_post_fix_version(getattr(t, "strategy_version", None))]
@@ -1569,6 +1579,7 @@ def get_analytics_breakdown(
         if not _is_trade_excluded(t, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
     ]
     payload = _build_breakdown_payload(db, trades, include_simulated=include_simulated, strategy_version=strategy_version, include_flagged=include_flagged)
+    payload["degraded_days"] = sorted(DEGRADED_DATES_IST)
     if strategy_version is None:
         post_fix_trades = [t for t in trades if is_post_fix_version(getattr(t, "strategy_version", None))]
         legacy_trades = [t for t in trades if not is_post_fix_version(getattr(t, "strategy_version", None))]
@@ -1649,6 +1660,9 @@ def get_analytics_report(
                     f"- **{ver}** ({LEGACY_ENGINE_LABEL}): {vperf['total_trades']} closed trades ({vperf['sample_status']}) | "
                     f"Win Rate: {vperf['win_rate_net']}% | Net P&L: ₹{vperf['net_pnl']:.2f}\n"
                 )
+
+    if perf.get("degraded_days"):
+        rep += f"\n> **Degraded Day(s):** {', '.join(perf['degraded_days'])} (execution/latency incident — interpret with caution)\n"
 
     return {"status": "success", "report": rep}
 
