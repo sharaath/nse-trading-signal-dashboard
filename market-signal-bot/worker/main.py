@@ -38,7 +38,14 @@ from signals.market_hours import (
     resolve_execution_gate,
 )
 from config.nse_holidays import is_nse_holiday, get_nse_holiday_name
-from config.system_settings import get_system_setting_str, get_system_setting_float, get_system_setting_bool, get_code_version
+from config.system_settings import (
+    EXPECTED_STRATEGY_VERSION,
+    get_running_strategy_version,
+    get_system_setting_float,
+    get_system_setting_bool,
+    get_code_version,
+    update_system_setting,
+)
 from signals.market_structure import MarketStructureMonitor
 
 import logging
@@ -873,7 +880,8 @@ def run_market_scan():
             indicators=analysis['indicators'],
             system_mode=system_mode,
             data_source=provider_src,
-            strategy_version=get_system_setting_str("strategy_version", "v3.2", db=db),
+            strategy_version=get_running_strategy_version(db=db),
+            code_version=get_code_version(),
             
             # Decisions logs
             strategy_score=analysis.get('strategy_score', 0.0),
@@ -1052,7 +1060,7 @@ def run_market_scan():
                 reason=analysis['reason'],
                 system_mode=system_mode,
                 data_source=effective_src,
-                strategy_version=get_system_setting_str("strategy_version", "v3.2", db=db),
+                strategy_version=get_running_strategy_version(db=db),
                 code_version=get_code_version(),
                 
                 # Detailed execution metrics
@@ -1355,6 +1363,74 @@ def _wrap_scheduled_job(job_id: str, func):
     return _runner
 
 
+def count_worker_processes() -> Optional[int]:
+    """Counts active Python processes running `worker.main` (returns None if OS query unavailable)."""
+    try:
+        import subprocess
+        if os.name == "nt":
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
+                "Where-Object { $_.CommandLine -match 'worker\\.main' } | "
+                "Measure-Object | Select-Object -ExpandProperty Count"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip().isdigit():
+                return int(res.stdout.strip())
+            return None
+        res = subprocess.run(["pgrep", "-f", "worker\\.main"], capture_output=True, text=True, timeout=5, check=False)
+        if res.returncode in (0, 1):
+            return len([ln for ln in res.stdout.splitlines() if ln.strip()])
+        return None
+    except Exception:
+        return None
+
+
+def run_worker_startup_self_check(
+    log_path: Optional[Any] = None,
+    db: Optional[Session] = None,
+    process_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Prints and logs startup diagnostics: commit, strategy_version, worker.log status, worker process count."""
+    commit_hash = get_code_version()
+    strat_ver = get_running_strategy_version(db=db) if db is not None else EXPECTED_STRATEGY_VERSION
+    log_path_str = str(log_path) if log_path is not None else ""
+    log_exists = bool(log_path_str and os.path.exists(log_path_str))
+    log_writable = False
+    if log_exists:
+        try:
+            with open(log_path_str, "a", encoding="utf-8"):
+                log_writable = True
+        except Exception:
+            log_writable = False
+    proc_cnt = process_count if process_count is not None else count_worker_processes()
+    proc_disp = str(proc_cnt) if proc_cnt is not None else "unknown"
+    report = {
+        "pid": os.getpid(),
+        "code_version": commit_hash,
+        "strategy_version": strat_ver,
+        "worker_log_path": log_path_str or None,
+        "worker_log_active": bool(log_exists and log_writable),
+        "worker_process_count": proc_cnt,
+    }
+    banner = (
+        f"[STARTUP_SELF_CHECK] pid={os.getpid()} commit={commit_hash} "
+        f"strategy_version={strat_ver} "
+        f"worker_log={log_path_str or 'NOT_CONFIGURED'} "
+        f"(active={report['worker_log_active']}) "
+        f"worker_processes={proc_disp}"
+    )
+    print(banner)
+    logger.info(banner)
+    if proc_cnt is not None and proc_cnt > 1:
+        logger.warning(f"[STARTUP_SELF_CHECK] Multiple worker.main processes detected: {proc_cnt}")
+    if not report["worker_log_active"]:
+        logger.warning(f"[STARTUP_SELF_CHECK] worker.log is NOT writable/active at {log_path_str or 'unset'}")
+    return report
+
+
 def main():
     global _WORKER_LOCK_HANDLE
     import sys
@@ -1405,6 +1481,24 @@ def main():
 
         from config.system_settings import seed_default_settings
         seed_default_settings(db)
+        try:
+            ver_res = update_system_setting(
+                db,
+                key="strategy_version",
+                new_value=EXPECTED_STRATEGY_VERSION,
+                source="startup",
+                commit_hash=get_code_version(),
+            )
+            logger.info(
+                f"[STARTUP_VERSION] Synced strategy_version={EXPECTED_STRATEGY_VERSION} "
+                f"(changed={ver_res['changed']}, prev={ver_res['old_value']})"
+            )
+        except Exception as ex:
+            logger.warning(f"Error syncing EXPECTED_STRATEGY_VERSION on startup: {ex}")
+        try:
+            run_worker_startup_self_check(log_path=log_path, db=db)
+        except Exception as ex:
+            logger.warning(f"Error running startup self-check: {ex}")
         try:
             close_stale_momentum_alerts(db, reference_ist_date=get_current_ist_time().date())
         except Exception as ex:

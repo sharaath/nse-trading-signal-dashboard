@@ -14,10 +14,10 @@ from db.database import SessionLocal
 from db.models import OptionMomentumHistory, PaperTrade, AlertCooldownState, DailyAlertQuota
 from db.instruments import get_lot_size
 from config.system_settings import (
+    get_running_strategy_version,
     get_system_setting_float,
     get_system_setting_int,
     get_system_setting_bool,
-    get_system_setting_str,
     get_code_version,
 )
 from signals.option_chain_provider import NSEOptionChainProvider
@@ -496,7 +496,7 @@ def try_create_dual_paper_trades_for_alert(
     sym_code = "^NSEI" if history_entry.symbol == "NIFTY" else ("^NSEBANK" if history_entry.symbol == "BANKNIFTY" else history_entry.symbol)
     dir_code = "BUY_CALL" if history_entry.option_type == "CE" else "BUY_PUT"
     entry_utc = ref_utc
-    strategy_ver = getattr(history_entry, "strategy_version", None) or get_system_setting_str("strategy_version", "v3.2", db=db)
+    strategy_ver = get_running_strategy_version(db=db)
     code_ver = getattr(history_entry, "code_version", None) or get_code_version()
     setup_src = getattr(trade_plan, "setup_source", None) or getattr(history_entry, "setup_source", None)
     ext_pct = getattr(trade_plan, "extension_pct", None)
@@ -702,7 +702,7 @@ def run_option_momentum_scan(explicit_test_flag: bool = False):
             return
 
         logger.info(f"Executing fast-option trade scan at {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')} [gate={gate_data_source}]...")
-        strategy_ver = get_system_setting_str("strategy_version", "v3.2", db=db)
+        strategy_ver = get_running_strategy_version(db=db)
         for symbol in symbols_to_scan:
             t_scan_start = time.monotonic()
             t_fetch_chain = time.monotonic()

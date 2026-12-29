@@ -6,10 +6,10 @@ from sqlalchemy.orm import Session
 
 from signals.option_trades import OptionTradePredictor, TradePlan
 from config.system_settings import (
+    get_running_strategy_version,
     get_system_setting_float,
     get_system_setting_int,
     get_system_setting_bool,
-    get_system_setting_str,
 )
 from signals.market_hours import get_current_utc_time
 from signals.option_gates import normalize_volume_to_contracts, passes_all_gates
@@ -272,7 +272,7 @@ class OptionMomentumDetector:
 
         # Config-driven Phase 3+ settings
         iv_warn_mult = get_system_setting_float("iv_warn_multiplier", 1.3, db=db)
-        strategy_ver = get_system_setting_str("strategy_version", "v3.2", db=db)
+        strategy_ver = get_running_strategy_version(db=db)
 
         chain_expiry_dates = records.get("expiryDates") or []
         default_expiry_str = chain_expiry_dates[0] if chain_expiry_dates else None
@@ -489,7 +489,7 @@ class OptionMomentumDetector:
         chain_expiry_dates = records.get("expiryDates") or []
         default_expiry_str = chain_expiry_dates[0] if chain_expiry_dates else None
         iv_warn_mult = get_system_setting_float("iv_warn_multiplier", 1.3, db=db)
-        strategy_ver = get_system_setting_str("strategy_version", "v3.2", db=db)
+        strategy_ver = get_running_strategy_version(db=db)
         min_oi = get_system_setting_int("min_option_oi", 10000, db=db)
         spot_df = option_chain.get("_spot_df")
         spot_adx = option_chain.get("_spot_adx")

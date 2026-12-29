@@ -1102,6 +1102,7 @@ EXCLUDED_AUDIT_FLAGS = (
     "FILL_SANITY_FAIL",
     "SUSPECT_PRE_V35",
     "NO_PAPER_TRADE_LATENCY",
+    "DEGRADED_DAY_LATENCY",
 )
 
 LEGACY_ENGINE_LABEL = "pre-fix engine — not comparable"

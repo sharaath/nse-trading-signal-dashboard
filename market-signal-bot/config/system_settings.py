@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import subprocess
@@ -6,6 +7,11 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from db.database import SessionLocal
 from db.models import SettingChange, SystemSettings
+
+logger = logging.getLogger(__name__)
+
+# Single source of truth for running code strategy_version (never silently overridden by DB edits)
+EXPECTED_STRATEGY_VERSION: str = "v3.7"
 
 _CACHED_CODE_VERSION: Optional[str] = None
 
@@ -53,7 +59,7 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, str] = {
     "min_option_alert_rr": "2.0",
 
     # Phase 3: Better Signals, Sanity Checks & Strategy Version
-    "strategy_version": "v3.2",
+    "strategy_version": EXPECTED_STRATEGY_VERSION,
     "score_gate_enabled": "false",
     "max_premium": "600.0",
     "tick_min_valid_price": "0.05",
@@ -180,6 +186,45 @@ def get_system_setting_bool(key: str, default: bool, db=None) -> bool:
     if raw is None:
         return default
     return str(raw).strip().lower() in ("true", "1", "yes", "on")
+
+
+def get_running_strategy_version(db=None) -> str:
+    """
+    Returns EXPECTED_STRATEGY_VERSION from running code (never a mid-run DB edit).
+    If system_settings['strategy_version'] differs from EXPECTED_STRATEGY_VERSION,
+    logs a warning and continues stamping rows with the running code's version.
+    """
+    db_ver: Optional[str] = None
+    owns_db = False
+    session = db
+    if session is None:
+        cached = _SETTINGS_CACHE.get("strategy_version")
+        if cached is not None:
+            db_ver = str(cached)
+        else:
+            try:
+                session = SessionLocal()
+                owns_db = True
+            except Exception:
+                session = None
+    if session is not None:
+        try:
+            row = session.query(SystemSettings).filter(SystemSettings.key == "strategy_version").first()
+            if row is not None and row.value is not None:
+                db_ver = str(row.value)
+        except Exception:
+            pass
+        finally:
+            if owns_db:
+                session.close()
+
+    if db_ver is not None and db_ver != EXPECTED_STRATEGY_VERSION:
+        logger.warning(
+            f"[VERSION_DRIFT] DB strategy_version='{db_ver}' differs from running code "
+            f"EXPECTED_STRATEGY_VERSION='{EXPECTED_STRATEGY_VERSION}'. "
+            f"Keeping '{EXPECTED_STRATEGY_VERSION}' until code/restart updates it."
+        )
+    return EXPECTED_STRATEGY_VERSION
 
 def seed_default_settings(db):
     """Seeds missing default settings into the system_settings table."""

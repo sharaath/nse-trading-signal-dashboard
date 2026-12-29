@@ -36,23 +36,23 @@ def test_db():
 
 
 def test_setting_changes_logged_and_strategy_version_autobumped(test_db):
-    assert get_system_setting_str("strategy_version", "v3.2", db=test_db) == "v3.2"
+    assert get_system_setting_str("strategy_version", "v3.7", db=test_db) == "v3.7"
 
     # Strategy setting change via /admin/settings handler must log SettingChange & bump strategy_version
     res1 = update_setting(SettingUpdate(key="max_premium", value="550.0"), db=test_db)
     assert res1["strategy_version_bumped"] is True
-    assert res1["strategy_version"] == "v3.3"
+    assert res1["strategy_version"] == "v3.8"
 
-    # Another strategy setting change bumps v3.3 -> v3.4
+    # Another strategy setting change bumps v3.8 -> v3.9
     res2 = update_system_setting(test_db, "skip_midday_chop", "true", source="test")
     assert res2["strategy_version_bumped"] is True
-    assert res2["strategy_version"] == "v3.4"
+    assert res2["strategy_version"] == "v3.9"
 
     # Non-strategy operational setting logs SettingChange WITHOUT bumping strategy_version
     res3 = update_system_setting(test_db, "data_gap_stale_seconds", "45.0", source="test")
     assert res3["changed"] is True
     assert res3["strategy_version_bumped"] is False
-    assert get_system_setting_str("strategy_version", "", db=test_db) == "v3.4"
+    assert get_system_setting_str("strategy_version", "", db=test_db) == "v3.9"
 
     # Heartbeat update never logs SettingChange or bumps version
     update_system_setting(test_db, "worker_heartbeat", "2026-12-17T08:00:00Z", source="worker")
@@ -60,9 +60,9 @@ def test_setting_changes_logged_and_strategy_version_autobumped(test_db):
     changes = test_db.query(SettingChange).order_by(SettingChange.id).all()
     keys_vals = [(c.key, c.old_value, c.new_value) for c in changes]
     assert ("max_premium", "600.0", "550.0") in keys_vals
-    assert ("strategy_version", "v3.2", "v3.3") in keys_vals
+    assert ("strategy_version", "v3.7", "v3.8") in keys_vals
     assert ("skip_midday_chop", "false", "true") in keys_vals
-    assert ("strategy_version", "v3.3", "v3.4") in keys_vals
+    assert ("strategy_version", "v3.8", "v3.9") in keys_vals
     assert ("data_gap_stale_seconds", "30.0", "45.0") in keys_vals
     assert all(c.key != "worker_heartbeat" for c in changes)
 

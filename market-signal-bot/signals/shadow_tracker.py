@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 from sqlalchemy.orm import Session
 
-from config.system_settings import get_system_setting_str
+from config.system_settings import get_running_strategy_version
 from db.models import ShadowBlockedContract
 from signals.market_hours import get_current_utc_time
 
@@ -143,7 +143,7 @@ def record_shadow_blocked_contract(
             if existing is not None:
                 return existing
 
-        strat_ver = strategy_version or get_system_setting_str("strategy_version", "v3.2", db=db)
+        strat_ver = strategy_version or get_running_strategy_version(db=db)
         row = ShadowBlockedContract(
             contract=contract_str,
             symbol=norm_sym,

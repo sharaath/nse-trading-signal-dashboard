@@ -495,3 +495,86 @@ def test_analytics_excludes_no_paper_trade_latency_and_marks_degraded_days(test_
     rep = get_analytics_report(db=db, include_simulated=False, strategy_version="v3.7", include_flagged=False)
     assert "Degraded Day(s):" in rep["report"]
     assert "2026-12-29" in rep["report"]
+
+
+def test_version_discipline_ignores_mid_run_db_edit_and_warns(test_db, caplog):
+    from config.system_settings import EXPECTED_STRATEGY_VERSION, get_running_strategy_version
+
+    db, _ = test_db
+    db.query(SystemSettings).filter(SystemSettings.key == "strategy_version").update({"value": "v9.9"})
+    db.commit()
+    clear_system_settings_cache()
+
+    with caplog.at_level(logging.WARNING):
+        resolved = get_running_strategy_version(db=db)
+    assert resolved == EXPECTED_STRATEGY_VERSION
+    assert any("VERSION_DRIFT" in r.message and "v9.9" in r.message for r in caplog.records)
+
+
+def test_startup_self_check_logs_commit_version_log_and_process_count(test_db, tmp_path, capsys):
+    from worker.main import run_worker_startup_self_check
+
+    db, _ = test_db
+    log_file = tmp_path / "worker.log"
+    log_file.write_text("ok\n", encoding="utf-8")
+
+    rep = run_worker_startup_self_check(log_path=log_file, db=db, process_count=1)
+    out = capsys.readouterr().out
+    assert rep["strategy_version"] == "v3.7"
+    assert rep["worker_log_active"] is True
+    assert rep["worker_process_count"] == 1
+    assert "[STARTUP_SELF_CHECK]" in out
+    assert f"commit={rep['code_version']}" in out
+    assert "strategy_version=v3.7" in out
+    assert "active=True" in out
+    assert "worker_processes=1" in out
+
+
+def test_daily_summary_reports_alert_to_trade_coverage_and_excludes_degraded_day_latency(test_db):
+    from api.main import get_analytics_performance
+
+    db, _ = test_db
+    base = datetime(2026, 12, 30, 5, 0, 0, tzinfo=timezone.utc)
+    a_with = OptionMomentumHistory(
+        symbol="NIFTY", strike=25200, option_type="PE", contract="NIFTY 25200 PE",
+        old_premium=50.0, new_premium=60.0, pct_change=5.0, oi_change=100, volume=10000,
+        spot_price=25200.0, data_source="live", strategy_version="v3.7", timestamp=base,
+    )
+    a_without = OptionMomentumHistory(
+        symbol="NIFTY", strike=25250, option_type="PE", contract="NIFTY 25250 PE",
+        old_premium=50.0, new_premium=60.0, pct_change=5.0, oi_change=100, volume=10000,
+        spot_price=25200.0, data_source="live", strategy_version="v3.7", timestamp=base + timedelta(minutes=1),
+    )
+    db.add_all([a_with, a_without])
+    db.flush()
+    db.add(PaperTrade(
+        symbol="^NSEI", direction="BUY_PUT", option_contract="NIFTY 25200 PE", alert_id=a_with.id,
+        qty=65, initial_qty=65, entry_price=60.0, current_price=70.0,
+        stop_loss=50.0, target_1=75.0, target_2=90.0, target_3=110.0, trailing_stop=50.0,
+        status="CLOSED", gross_pnl=650.0, net_pnl=600.0, total_transaction_cost=50.0,
+        data_source="live", strategy_version="v3.7",
+        entry_time=base, exit_time=base + timedelta(minutes=5),
+    ))
+    db.add(PaperTrade(
+        symbol="^NSEI", direction="BUY_PUT", option_contract="NIFTY 25300 PE",
+        qty=65, initial_qty=65, entry_price=60.0, current_price=50.0,
+        stop_loss=50.0, target_1=75.0, target_2=90.0, target_3=110.0, trailing_stop=50.0,
+        status="CLOSED", gross_pnl=-650.0, net_pnl=-700.0, total_transaction_cost=50.0,
+        data_source="live", strategy_version="v3.7", audit_flag="DEGRADED_DAY_LATENCY",
+        entry_time=base, exit_time=base + timedelta(minutes=5),
+    ))
+    db.commit()
+
+    msg, metrics = build_daily_v3_summary(db, target_date_ist=date(2026, 12, 30), strategy_version="v3.7")
+    assert metrics["alerts_sent_live"] == 2
+    assert metrics["alerts_with_paper_trades"] == 1
+    assert metrics["alerts_without_paper_trades"] == 1
+    assert "Alert→Trade Coverage:" in msg
+    assert "without trades `1`" in msg
+    assert metrics["net_pnl"] == 600.0
+
+    perf_clean = get_analytics_performance(db=db, strategy_version="v3.7", include_flagged=False)
+    perf_all = get_analytics_performance(db=db, strategy_version="v3.7", include_flagged=True)
+    assert perf_clean["total_trades"] == 1
+    assert perf_all["total_trades"] == 2
+

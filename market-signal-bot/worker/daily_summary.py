@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from db.database import SessionLocal
 from db.models import OptionMomentumHistory, PaperTrade, SystemSettings, UserSubscription
-from config.system_settings import get_system_setting_str, DEGRADED_DATES_IST
+from config.system_settings import get_running_strategy_version, DEGRADED_DATES_IST
 from signals.market_hours import IST, get_current_ist_time, get_market_closed_reason, is_trading_day
 from signals.providers.angelone_rate_limiter import RUNTIME_TELEMETRY
 from worker.option_scanner import send_telegram_alert
@@ -41,7 +41,7 @@ def _is_post_fix_version(ver: Optional[str]) -> bool:
 
 def _is_clean_v3_row(audit_flag: Optional[str], data_source: Optional[str]) -> bool:
     flag = audit_flag or ""
-    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG", "PHANTOM_TRAIL_FILL", "TRAIL_STOP_JUMP", "FILL_SANITY_FAIL", "SUSPECT_PRE_V35", "NO_PAPER_TRADE_LATENCY")):
+    if any(bad in flag for bad in ("OFF_HOURS_TEST", "BAD_TICK_EXIT", "PHANTOM_LIMIT_FILL", "SIMULATED_DATA", "MAX_PREMIUM_BUG", "STALE_SPOT_DATA_BUG", "DATA_GAP_BLIND", "HOLIDAY_TRADE", "ENGINE_SYMBOL_BUG", "PHANTOM_TRAIL_FILL", "TRAIL_STOP_JUMP", "FILL_SANITY_FAIL", "SUSPECT_PRE_V35", "NO_PAPER_TRADE_LATENCY", "DEGRADED_DAY_LATENCY")):
         return False
     if (data_source or "").lower() in ("simulated", "synthetic", "test", "fallback", "offline"):
         return False
@@ -104,6 +104,19 @@ def build_daily_v3_summary(
         and day_start_ist <= _to_utc(a.timestamp).astimezone(IST) < day_end_ist
         and _is_clean_v3_row(a.audit_flag, a.data_source)
     ]
+
+    # Alert -> paper-trade coverage for ALL live alerts on this IST day (should have 0 without trades)
+    day_live_alerts = [
+        a for a in db.query(OptionMomentumHistory).all()
+        if a.timestamp
+        and day_start_ist <= _to_utc(a.timestamp).astimezone(IST) < day_end_ist
+        and (a.data_source or "").lower() not in ("simulated", "synthetic", "test", "fallback", "offline")
+    ]
+    alert_ids_with_trades = {
+        int(row[0]) for row in db.query(PaperTrade.alert_id).filter(PaperTrade.alert_id != None).all()
+    }
+    alerts_with_trades = sum(1 for a in day_live_alerts if a.id in alert_ids_with_trades)
+    alerts_without_trades = len(day_live_alerts) - alerts_with_trades
 
     all_trades = db.query(PaperTrade).filter(
         PaperTrade.strategy_version == strategy_version
@@ -216,6 +229,9 @@ def build_daily_v3_summary(
         "strategy_version": strategy_version,
         "engine_label": engine_label,
         "alerts_sent": len(today_alerts),
+        "alerts_sent_live": len(day_live_alerts),
+        "alerts_with_paper_trades": alerts_with_trades,
+        "alerts_without_paper_trades": alerts_without_trades,
         "trades": len(executed_trades),
         "closed_trades": len(closed_trades),
         "wins": wins,
@@ -258,6 +274,7 @@ def build_daily_v3_summary(
         f"*Date:* `{date_str}` (IST)" + (" ⚠️ *DEGRADED DAY*" if is_degraded_day else ""),
         "",
         f"• *Alerts Sent:* `{metrics['alerts_sent']}`",
+        f"• *Alert→Trade Coverage:* sent `{metrics['alerts_sent_live']}` | with trades `{metrics['alerts_with_paper_trades']}` | without trades `{metrics['alerts_without_paper_trades']}` (target: 0)",
         f"• *Trades Executed:* `{metrics['trades']}` (Closed: `{metrics['closed_trades']}`)",
         f"• *Wins / Losses:* `{metrics['wins']}` / `{metrics['losses']}`",
         f"• *Net P&L:* *₹{metrics['net_pnl']:+,.2f}*",
@@ -301,7 +318,7 @@ def run_daily_v3_summary_job(
     if owns_db:
         db = SessionLocal()
     try:
-        active_ver = strategy_version or get_system_setting_str("strategy_version", "v3.2", db=db)
+        active_ver = strategy_version or get_running_strategy_version(db=db)
         ref_date = target_date_ist or get_current_ist_time().date()
         ref_dt_ist = datetime(ref_date.year, ref_date.month, ref_date.day, 15, 45, tzinfo=IST)
         if not is_trading_day(ref_dt_ist):

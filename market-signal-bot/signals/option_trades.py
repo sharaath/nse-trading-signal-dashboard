@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from db.instruments import get_lot_size
 from config.system_settings import (
+    get_running_strategy_version,
     get_system_setting,
     get_system_setting_float,
     get_system_setting_int,
@@ -584,7 +585,7 @@ class OptionTradePredictor:
         sl_k = get_system_setting_float("option_sl_atr_multiplier", 1.8, db=db)
         sl_max_cap_pct = get_system_setting_float("option_sl_max_cap_pct", 12.0, db=db)
         strong_adx_thresh = get_system_setting_float("adx_strong_trend_threshold", 25.0, db=db)
-        strategy_ver = get_system_setting_str("strategy_version", "v3.2", db=db)
+        strategy_ver = get_running_strategy_version(db=db)
         min_spike_thresh = get_system_setting_float("spike_min_pct_change", 4.0, db=db)
         resolved_source = setup_source or ("ONE_MIN_SPIKE" if one_min_pct_change >= min_spike_thresh else "DAY_CHANGE_SCAN")
 
